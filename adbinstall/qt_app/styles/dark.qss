@@ -1,0 +1,89 @@
+/* ADB 批量安装工具 v2 — 深色主题 (dark.qss)，基调取自原版深色 token #202020 系 */
+QMainWindow, QWidget { background: #202020; color: #E8E8E8; font-family: "Microsoft YaHei", "PingFang SC", sans-serif; font-size: 13px; }
+QMainWindow[ftpMode="true"] { background: #202020; }
+
+QLabel { background: transparent; }
+QLabel#titleLabel { font-size: 17px; font-weight: bold; }
+QLabel#stepLabel { font-size: 13px; font-weight: bold; }
+QLabel#stepLabel[state="done"] { color: #3FB950; }
+QLabel#stepLabel[state="current"] { color: #58A6FF; }
+QLabel#stepLabel[state="todo"] { color: #8B8B8B; }
+QLabel#countLabel { color: #AAAAAA; font-size: 12px; }
+QLabel#subLabel { color: #AAAAAA; font-size: 12px; }
+QLabel#emptyLabel { color: #AAAAAA; font-size: 13px; }
+QLabel#hintLabel { color: #8B8B8B; font-size: 12px; }
+QLabel#warnLabel { color: #E3B341; font-size: 12px; }
+QLabel#summaryLabel { font-size: 13px; font-weight: bold; }
+QLabel#detailReason { font-size: 13px; font-weight: bold; }
+QLabel#cardTitle { font-size: 13px; font-weight: bold; }
+QLabel#cardSub { color: #BBBBBB; font-size: 12px; }
+QLabel#statusDot { font-size: 16px; }
+QLabel#adbBadge[adb="ok"] { color: #3FB950; font-weight: bold; }
+QLabel#adbBadge[adb="bad"] { color: #F85149; font-weight: bold; }
+QLabel#adbBadge[adb="checking"] { color: #8B8B8B; font-weight: bold; }
+
+QFrame#topBar { background: #2B2B2B; border-bottom: 1px solid #3A3A3A; }
+QFrame#stepBar { background: #2B2B2B; border-bottom: 1px solid #3A3A3A; }
+QFrame#panel { background: #2B2B2B; border: 1px solid #3A3A3A; border-radius: 8px; }
+QFrame#execBar { background: #2B2B2B; border-top: 1px solid #3A3A3A; }
+QFrame#modeCard { background: #1F2E45; border: 1px solid #2D4A6E; border-radius: 8px; }
+QMainWindow[ftpMode="true"] QFrame#modeCard { background: #3A2E14; border: 1px solid #6B5316; }
+QFrame#guideCard { background: #3A2E14; border: 1px solid #6B5316; border-radius: 8px; }
+QFrame#detailPanel { background: #2B2B2B; border: 1px solid #3A3A3A; border-radius: 8px; }
+
+QPushButton { background: #3C3C3C; border: 1px solid #555555; border-radius: 6px; padding: 6px 12px; color: #E8E8E8; }
+QPushButton:hover { background: #4A4A4A; }
+QPushButton:pressed { background: #555555; }
+QPushButton:disabled { color: #777777; background: #2B2B2B; border-color: #3A3A3A; }
+QPushButton#startButton { background: #1F6FEB; color: #FFFFFF; font-size: 15px; font-weight: bold; border: none; padding: 12px; border-radius: 8px; }
+QPushButton#startButton:hover { background: #388BFD; }
+QPushButton#startButton:disabled { background: #3A4A5E; color: #AAAAAA; }
+QMainWindow[ftpMode="true"] QPushButton#startButton { background: #B45309; }
+QMainWindow[ftpMode="true"] QPushButton#startButton:hover { background: #D97706; }
+QMainWindow[ftpMode="true"] QPushButton#startButton:disabled { background: #5C4426; color: #AAAAAA; }
+QPushButton#dangerButton { background: #DA3633; color: #FFFFFF; border: none; }
+QPushButton#dangerButton:hover { background: #F85149; }
+QPushButton#linkButton { background: transparent; border: none; color: #58A6FF; padding: 2px 4px; text-decoration: underline; }
+QPushButton#linkButton:hover { background: transparent; color: #79B8FF; }
+QPushButton#smallButton { padding: 3px 8px; font-size: 12px; }
+QPushButton#segButton { border-radius: 0px; padding: 7px 16px; font-weight: bold; }
+QPushButton#segButton[checked="true"] { background: #1F6FEB; color: #FFFFFF; }
+QMainWindow[ftpMode="true"] QPushButton#segButton[checked="true"] { background: #B45309; }
+QPushButton#segButton[checked="false"] { background: #3C3C3C; color: #E8E8E8; }
+
+QLineEdit, QComboBox, QSpinBox { background: #1F1F1F; border: 1px solid #555555; border-radius: 6px; padding: 6px 8px; selection-background-color: #1F6FEB; color: #E8E8E8; }
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border: 1px solid #58A6FF; }
+QLineEdit[error="true"] { border: 1px solid #F85149; background: #3A1F1F; }
+QComboBox::drop-down { border: none; }
+QComboBox QAbstractItemView { background: #2B2B2B; selection-background-color: #1F2E45; color: #E8E8E8; }
+
+QCheckBox::indicator { width: 20px; height: 20px; }
+QCheckBox::indicator:unchecked { border: 2px solid #888888; border-radius: 4px; background: #1F1F1F; }
+QCheckBox::indicator:checked { border: 2px solid #58A6FF; border-radius: 4px; background: #1F6FEB; image: none; }
+
+QListWidget { background: #2B2B2B; border: 1px solid #3A3A3A; border-radius: 6px; outline: none; }
+QListWidget::item { border-bottom: 1px solid #333333; padding: 2px; }
+QListWidget::item:selected { background: #1F2E45; }
+QListWidget::item:hover { background: #333333; }
+
+QTableWidget { background: #2B2B2B; border: 1px solid #3A3A3A; gridline-color: #333333; outline: none; }
+QTableWidget::item:selected { background: #1F2E45; color: #E8E8E8; }
+QHeaderView::section { background: #202020; color: #AAAAAA; border: none; border-bottom: 1px solid #3A3A3A; padding: 6px; font-weight: bold; }
+
+QProgressBar { border: 1px solid #555555; border-radius: 4px; background: #1F1F1F; text-align: center; height: 18px; }
+QProgressBar::chunk { background: #1F6FEB; border-radius: 3px; }
+QMainWindow[ftpMode="true"] QProgressBar::chunk { background: #B45309; }
+QProgressBar#ftpBar::chunk { background: #D97706; }
+
+QScrollBar:vertical { background: #202020; width: 12px; border: none; }
+QScrollBar::handle:vertical { background: #555555; border-radius: 6px; min-height: 24px; }
+QScrollBar::handle:vertical:hover { background: #6A6A6A; }
+QScrollBar:horizontal { background: #202020; height: 12px; border: none; }
+QScrollBar::handle:horizontal { background: #555555; border-radius: 6px; min-width: 24px; }
+QScrollBar::add-line, QScrollBar::sub-line { height: 0px; width: 0px; }
+
+QTextEdit { background: #1F1F1F; border: 1px solid #555555; border-radius: 6px; color: #E8E8E8; }
+QDialog { background: #202020; }
+QGroupBox { border: 1px solid #3A3A3A; border-radius: 6px; margin-top: 10px; padding-top: 10px; font-weight: bold; }
+QGroupBox::title { subcontrol-origin: margin; left: 8px; }
+QToolTip { background: #2B2B2B; color: #E8E8E8; border: 1px solid #555555; padding: 4px; }

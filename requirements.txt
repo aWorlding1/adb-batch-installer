@@ -1,0 +1,3 @@
+# 唯一第三方依赖：PySide6（Qt 完整版界面）。
+# Tk 模式零依赖，只用 Python 标准库；没装 PySide6 时自动进 Tk 模式。
+PySide6>=6.6,<7

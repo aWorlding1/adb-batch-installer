@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+*.log
+
+# 应用运行时文件
+logs/
+settings.json
+settings.corrupt.*.json
+tk_state.json
+
+# 系统文件
+.DS_Store
+Thumbs.db
+Desktop.ini

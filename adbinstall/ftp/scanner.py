@@ -1,0 +1,483 @@
+"""局域网 FTP 扫描：线程池 64 并发、单点 TCP 超时 0.5s、先 2121 后 21。
+
+三级确认：TCP 通 -> 220 banner -> 匿名登录；530 标 auth_required=True。
+网段默认自动取本机网段（P1-3：读真实掩码，不再默认 /24），
+取不到回落 192.168.101.0/24。扫 .1-.254（跳过本机 IP），可取消，结果批量回传。
+目标：254 地址 3-6 秒。
+
+M9：扫描缓存（host:port -> last_seen，默认 10 分钟）。scan_with_cache()
+先快速确认缓存里的 IP 还在不在，再全扫补新；缓存只加速已知设备，
+绝不能只扫缓存——全扫始终执行。
+"""
+from __future__ import annotations
+
+import ftplib
+import ipaddress
+import json
+import re
+import socket
+import subprocess
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from ..logging_setup import get_logger
+from ..models import DeviceInfo, FtpScanResult
+from ..utils import parse_subnet
+
+log = get_logger(__name__)
+
+DEFAULT_PORTS = (2121, 21)
+KNOWN_FTP_PORTS = frozenset({21, 2121, 2122, 8021, 2120})
+DEFAULT_WORKERS = 64
+DEFAULT_TCP_TIMEOUT = 0.5
+BANNER_TIMEOUT = 1.5
+FALLBACK_SUBNET = "192.168.101.0/24"
+DEFAULT_CACHE_TTL_SECONDS = 600  # M9：10 分钟
+
+
+# ---------------------------------------------------------------------------
+# P1-3：真实掩码 / 多网卡
+# ---------------------------------------------------------------------------
+def _prefix_from_mask(mask: str) -> int | None:
+    try:
+        return ipaddress.IPv4Network(f"0.0.0.0/{mask}", strict=False).prefixlen
+    except ValueError:
+        return None
+
+
+def _interfaces_from_ipconfig() -> list[tuple[str, int, str]]:
+    """Windows：解析 ipconfig（IPv4 Address + Subnet Mask 成对出现）。"""
+    out: list[tuple[str, int, str]] = []
+    try:
+        res = subprocess.run(["ipconfig"], capture_output=True, timeout=10)
+        text = res.stdout.decode("utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        return out
+    current_name = ""
+    current_ip: str | None = None
+    for line in text.splitlines():
+        if line and not line.startswith((" ", "\t")) and ":" in line:
+            current_name = line.split(":")[0].strip()
+            current_ip = None
+        m_ip = re.search(r"IPv4 Address[^:]*:\s*([\d.]+)", line)
+        if m_ip:
+            current_ip = m_ip.group(1)
+        m_mask = re.search(r"Subnet Mask[^:]*:\s*([\d.]+)", line)
+        if m_mask and current_ip:
+            prefix = _prefix_from_mask(m_mask.group(1))
+            if prefix is not None:
+                out.append((current_ip, prefix, current_name))
+            current_ip = None
+    return out
+
+
+def _interfaces_from_ip_addr() -> list[tuple[str, int, str]]:
+    """Linux/macOS：解析 `ip addr`（inet x.x.x.x/prefix dev name）。"""
+    out: list[tuple[str, int, str]] = []
+    for cmd in (["ip", "addr"], ["ifconfig"]):
+        try:
+            res = subprocess.run(cmd, capture_output=True, timeout=10)
+        except Exception:  # noqa: BLE001
+            continue
+        text = res.stdout.decode("utf-8", errors="replace")
+        for m in re.finditer(r"inet\s+(\d+\.\d+\.\d+\.\d+)/(\d+).*?(?:dev\s+(\S+))?", text):
+            out.append((m.group(1), int(m.group(2)), m.group(3) or ""))
+        if out:
+            return out
+    return out
+
+
+def _interfaces_from_ioctl() -> list[tuple[str, int, str]]:
+    """Linux 兜底：socket ioctl SIOCGIFADDR/SIOCGIFNETMASK 枚举网卡。"""
+    out: list[tuple[str, int, str]] = []
+    try:
+        import fcntl
+        import struct
+    except ImportError:
+        return out
+    SIOCGIFADDR = 0x8915
+    SIOCGIFNETMASK = 0x891B
+    try:
+        names = [n for n, _ in socket.if_nameindex()]
+    except OSError:
+        return out
+    for name in names:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                packed = struct.pack("256s", name.encode()[:15])
+                ip = socket.inet_ntoa(fcntl.ioctl(s.fileno(), SIOCGIFADDR, packed)[20:24])
+                mask = socket.inet_ntoa(fcntl.ioctl(s.fileno(), SIOCGIFNETMASK, packed)[20:24])
+            finally:
+                s.close()
+        except OSError:
+            continue
+        prefix = _prefix_from_mask(mask)
+        if prefix is not None:
+            out.append((ip, prefix, name))
+    return out
+
+
+def list_local_interfaces() -> list[tuple[str, int, str]]:
+    """列出本机 IPv4 接口：[(ip, 前缀长度, 接口名)]，排除回环。"""
+    ifaces: list[tuple[str, int, str]] = []
+    for getter in (_interfaces_from_ip_addr, _interfaces_from_ipconfig,
+                   _interfaces_from_ioctl):
+        try:
+            ifaces = getter()
+        except Exception:  # noqa: BLE001
+            ifaces = []
+        if ifaces:
+            break
+    out = []
+    seen: set[str] = set()
+    for ip, prefix, name in ifaces:
+        if ip.startswith("127.") or ip in seen:
+            continue
+        seen.add(ip)
+        out.append((ip, prefix, name))
+    return out
+
+
+def list_local_subnets() -> list[str]:
+    """多网卡时供用户选的网段列表（CIDR）。"""
+    subnets = []
+    for ip, prefix, _name in list_local_interfaces():
+        try:
+            net = ipaddress.IPv4Network(f"{ip}/{prefix}", strict=False)
+            subnets.append(str(net))
+        except ValueError:
+            continue
+    return subnets
+
+
+def local_subnet(interface_ip: str | None = None) -> str:
+    """自动取本机网段：默认路由接口的真实掩码；取不到回落 /24 再回落默认网段。
+
+    interface_ip：多网卡时指定用哪个接口的 IP，None 则用默认路由接口。
+    """
+    try:
+        # 默认路由接口的 IP（UDP connect 不发真实流量）
+        default_ip = None
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("8.8.8.8", 80))
+            default_ip = s.getsockname()[0]
+        finally:
+            s.close()
+        want = interface_ip or default_ip
+        for ip, prefix, _name in list_local_interfaces():
+            if want is not None and ip == want:
+                net = ipaddress.IPv4Network(f"{ip}/{prefix}", strict=False)
+                return str(net)
+        if want:
+            # 接口列表里没找到该 IP：至少用它的前三段拼 /24，不静默扫错网段
+            parts = want.split(".")
+            if len(parts) == 4:
+                log.warning("接口 %s 不在接口列表里，按 /24 估算网段", want)
+                return f"{parts[0]}.{parts[1]}.{parts[2]}.0/24"
+    except Exception as exc:  # noqa: BLE001
+        log.debug("取本机网段失败，回落 %s：%s", FALLBACK_SUBNET, exc)
+    return FALLBACK_SUBNET
+
+
+def local_ip() -> str | None:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+        finally:
+            s.close()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+# ---------------------------------------------------------------------------
+# M9：扫描缓存
+# ---------------------------------------------------------------------------
+class ScanCache:
+    """host:port -> FtpScanResult + last_seen。只加速已知设备，绝不代替全扫。
+
+    cache_file 为 None 时只放内存；传入路径时落盘（JSON），下次启动仍可用。
+    """
+
+    def __init__(self, cache_file: str | Path | None = None,
+                 ttl_seconds: int = DEFAULT_CACHE_TTL_SECONDS):
+        self.cache_file = Path(cache_file) if cache_file else None
+        self.ttl_seconds = ttl_seconds
+        self._lock = threading.Lock()
+        self._entries: dict[str, FtpScanResult] = {}
+        self._load_disk()
+
+    def _load_disk(self) -> None:
+        if not self.cache_file:
+            return
+        try:
+            if self.cache_file.exists():
+                data = json.loads(self.cache_file.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    for key, item in data.items():
+                        if isinstance(item, dict):
+                            self._entries[key] = FtpScanResult(
+                                host=item.get("host", key.rsplit(":", 1)[0]),
+                                port=int(item.get("port", key.rsplit(":", 1)[-1] or 2121)),
+                                banner=item.get("banner", ""),
+                                auth_required=bool(item.get("auth_required", False)),
+                                matched_device_id=item.get("matched_device_id"),
+                                first_seen_at=float(item.get("first_seen_at", 0) or 0),
+                                last_seen_at=float(item.get("last_seen_at", 0) or 0))
+        except Exception:  # noqa: BLE001
+            self._entries = {}
+
+    def _save_disk(self) -> None:
+        if not self.cache_file:
+            return
+        try:
+            self.cache_file.parent.mkdir(parents=True, exist_ok=True)
+            payload = {k: {"host": v.host, "port": v.port, "banner": v.banner,
+                           "auth_required": v.auth_required,
+                           "matched_device_id": v.matched_device_id,
+                           "first_seen_at": v.first_seen_at,
+                           "last_seen_at": v.last_seen_at}
+                       for k, v in self._entries.items()}
+            tmp = self.cache_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self.cache_file)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("扫描缓存写盘失败：%s", exc)
+
+    def put(self, result: FtpScanResult) -> None:
+        result.last_seen_at = time.time()
+        with self._lock:
+            self._entries[result.key] = result
+        self._save_disk()
+
+    def put_many(self, results: list[FtpScanResult]) -> None:
+        now = time.time()
+        with self._lock:
+            for r in results:
+                r.last_seen_at = now
+                self._entries[r.key] = r
+        self._save_disk()
+
+    def get_fresh(self, now: float | None = None) -> list[FtpScanResult]:
+        """TTL 内的缓存条目（未过期的已知设备）。"""
+        now = now if now is not None else time.time()
+        with self._lock:
+            return [r for r in self._entries.values()
+                    if now - r.last_seen_at <= self.ttl_seconds]
+
+    def prune(self) -> int:
+        now = time.time()
+        with self._lock:
+            stale = [k for k, v in self._entries.items()
+                     if now - v.last_seen_at > self.ttl_seconds]
+            for k in stale:
+                del self._entries[k]
+        if stale:
+            self._save_disk()
+        return len(stale)
+
+
+# ---------------------------------------------------------------------------
+# 探针（三级确认）
+# ---------------------------------------------------------------------------
+def _read_banner(sock: socket.socket) -> str:
+    """banner 读失败重试一次（P1-4：架构 §9.2 要求）。"""
+    last_exc: OSError | None = None
+    for _ in range(2):
+        try:
+            sock.settimeout(BANNER_TIMEOUT)
+            data = sock.recv(1024)
+            return data.decode("utf-8", errors="replace").strip()
+        except OSError as exc:
+            last_exc = exc
+    if last_exc is not None:
+        log.debug("读 banner 失败（已重试 1 次）：%s", last_exc)
+    return ""
+
+
+def _probe_host(host: str, ports: tuple[int, ...],
+                tcp_timeout: float) -> FtpScanResult | None:
+    """三级确认。返回 FtpScanResult 或 None（不是 FTP）。
+
+    P1-4：任一端口的登录/验证失败只放弃该端口，继续试下一端口，
+    不再直接 return None 漏扫整台设备。
+    """
+    for port in ports:
+        t0 = time.monotonic()
+        try:
+            sock = socket.create_connection((host, port), timeout=tcp_timeout)
+        except OSError:
+            continue  # 该端口未开，试下一个端口
+        banner = ""
+        try:
+            banner = _read_banner(sock)
+            if not banner.startswith("220"):
+                # 端口开着但不是 FTP（如路由器管理口），试下一个端口
+                continue
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        # Level 3：匿名登录
+        ftp = ftplib.FTP()
+        try:
+            ftp.connect(host, port, timeout=BANNER_TIMEOUT)
+            try:
+                ftp.login("anonymous", "anonymous@example.com")
+                auth_required = False
+            except ftplib.error_perm as exc:
+                if "530" in str(exc):
+                    auth_required = True
+                else:
+                    # 非 530 的登录拒绝：该端口不是目标 FTP，试下一个端口
+                    continue
+            return FtpScanResult(host=host, port=port, banner=banner,
+                                 auth_required=auth_required,
+                                 rtt_ms=(time.monotonic() - t0) * 1000)
+        except ftplib.error_perm:
+            continue
+        except Exception as exc:  # noqa: BLE001
+            log.debug("验证 %s:%s 失败：%s", host, port, exc)
+            continue
+        finally:
+            try:
+                ftp.quit()
+            except Exception:  # noqa: BLE001
+                try:
+                    ftp.close()
+                except Exception:  # noqa: BLE001
+                    pass
+    return None
+
+
+def scan_subnet(subnet: str, ports: tuple[int, ...] = DEFAULT_PORTS,
+                workers: int = DEFAULT_WORKERS, tcp_timeout: float = DEFAULT_TCP_TIMEOUT,
+                cancel_event: threading.Event | None = None,
+                on_result=None, on_progress=None,
+                adb_devices: list[DeviceInfo] | None = None,
+                batch_size: int = 10, batch_interval: float = 0.2
+                ) -> list[FtpScanResult]:
+    """扫描一个网段。on_result 批量回传（每攒 batch_size 条或 batch_interval 秒）。
+
+    adb_devices：用于按 IP 关联 ADB 设备，显示型号；对不上写“未识别设备”
+    （关联只在展示层，这里只填 matched_device_id）。
+    """
+    hosts = parse_subnet(subnet)
+    own_ip = local_ip()
+    hosts = [h for h in hosts if h != own_ip]  # 跳过本机 IP
+    total = len(hosts)
+    results: list[FtpScanResult] = []
+    seen: set[str] = set()
+    lock = threading.Lock()
+    scanned = [0]
+    batch: list[FtpScanResult] = []
+    last_flush = [time.monotonic()]
+
+    def _flush(force: bool = False) -> None:
+        if not on_result:
+            return
+        now = time.monotonic()
+        if batch and (force or len(batch) >= batch_size
+                      or now - last_flush[0] >= batch_interval):
+            on_result(list(batch))
+            batch.clear()
+            last_flush[0] = now
+
+    def _check(host: str):
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        res = _probe_host(host, ports, tcp_timeout)
+        with lock:
+            scanned[0] += 1
+            if res is not None and res.key not in seen:
+                seen.add(res.key)
+                if adb_devices:
+                    for d in adb_devices:
+                        ips = [d.wifi_ip] if d.wifi_ip else []
+                        ips += d.wifi_ips or []
+                        dev_ip = d.id.split(":")[0] if ":" in d.id else ""
+                        if res.host in ips or res.host == dev_ip:
+                            res.matched_device_id = d.id
+                            break
+                results.append(res)
+                batch.append(res)
+                _flush()
+            if on_progress:
+                on_progress(scanned[0], total, len(results))
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(_check, h) for h in hosts]
+        for f in futs:
+            if cancel_event is not None and cancel_event.is_set():
+                ex.shutdown(wait=False, cancel_futures=True)
+                break
+            try:
+                f.result()
+            except Exception as exc:  # noqa: BLE001
+                log.debug("扫描探针异常：%s", exc)
+    _flush(force=True)
+    if on_progress:
+        on_progress(scanned[0], total, len(results))
+    return results
+
+
+def scan_with_cache(subnet: str, cache: ScanCache,
+                    ports: tuple[int, ...] = DEFAULT_PORTS,
+                    workers: int = DEFAULT_WORKERS,
+                    tcp_timeout: float = DEFAULT_TCP_TIMEOUT,
+                    cancel_event: threading.Event | None = None,
+                    on_result=None, on_progress=None,
+                    adb_devices: list[DeviceInfo] | None = None
+                    ) -> list[FtpScanResult]:
+    """M9 两段扫描：先快速确认缓存里的 IP 还在不在，再全扫补新。
+
+    阶段 1：并发探缓存条目（TTL 内），确认的立即经 on_result 回传；
+    阶段 2：始终全扫一次（缓存绝不能代替全扫），新设备实时追加。
+    返回去重后的全部结果，并把结果写回缓存。
+    """
+    cached = cache.get_fresh()
+    confirmed: list[FtpScanResult] = []
+    if cached and not (cancel_event is not None and cancel_event.is_set()):
+        def _confirm(entry: FtpScanResult) -> FtpScanResult | None:
+            res = _probe_host(entry.host, (entry.port,), tcp_timeout)
+            if res is not None:
+                res.first_seen_at = entry.first_seen_at
+                if adb_devices:
+                    for d in adb_devices:
+                        ips = ([d.wifi_ip] if d.wifi_ip else []) + (d.wifi_ips or [])
+                        dev_ip = d.id.split(":")[0] if ":" in d.id else ""
+                        if res.host in ips or res.host == dev_ip:
+                            res.matched_device_id = d.id
+                            break
+                return res
+            return None
+
+        with ThreadPoolExecutor(max_workers=min(32, max(1, len(cached)))) as ex:
+            for res in ex.map(_confirm, cached):
+                if res is not None:
+                    confirmed.append(res)
+        if confirmed and on_result:
+            on_result(list(confirmed))
+    confirmed_keys = {r.key for r in confirmed}
+    phase2_on_result = None
+    if on_result:
+        def phase2_on_result(batch, _seen=confirmed_keys):
+            fresh = [r for r in batch if r.key not in _seen]
+            if fresh:
+                on_result(fresh)
+    full = scan_subnet(subnet, ports=ports, workers=workers, tcp_timeout=tcp_timeout,
+                       cancel_event=cancel_event, on_result=phase2_on_result,
+                       on_progress=on_progress, adb_devices=adb_devices)
+    merged: dict[str, FtpScanResult] = {r.key: r for r in confirmed}
+    for r in full:
+        merged[r.key] = r
+    results = list(merged.values())
+    cache.put_many(results)
+    cache.prune()
+    return results
