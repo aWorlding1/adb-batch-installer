@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -165,6 +166,10 @@ DEFAULTS: dict = {
     "device_names": {},
     "ftp_endpoints": {},
     "dont_show_ftp_warning": False,
+    "ftp_speed_limit_mbps": 0.0,
+    "scan_cache_ttl_seconds": 600,
+    "theme_mode": "light",           # M10：follow_system/light/dark，默认 light 保持 v3 行为
+    "track_devices_enabled": False,  # M9：USB 插拔自动刷新，默认关闭
 }
 
 
@@ -289,8 +294,84 @@ class QtSettings:
         self.set("device_names", names)
         self.save_debounced()
 
+    # -- v4 M4：设备分组（核心 adbinstall.core.groups；存储在 settings.json，
+    #    与 device_remarks 同处：device_groups 定义列表 + device_group_map 映射）--
+    def list_device_groups(self) -> list[str]:
+        from adbinstall.core import groups as _groups
+        return _groups.list_groups(self._core) if self._core is not None else []
+
+    def add_device_group(self, name: str) -> bool:
+        from adbinstall.core import groups as _groups
+        if self._core is None:
+            return False
+        ok = _groups.add_group(self._core, name)
+        if ok:
+            self.save()
+        return ok
+
+    def rename_device_group(self, old: str, new: str,
+                            devices=None) -> bool:
+        from adbinstall.core import groups as _groups
+        if self._core is None:
+            return False
+        ok = _groups.rename_group(self._core, old, new, devices)
+        if ok:
+            self.save()
+        return ok
+
+    def delete_device_group(self, name: str, devices=None) -> bool:
+        from adbinstall.core import groups as _groups
+        if self._core is None:
+            return False
+        ok = _groups.delete_group(self._core, name, devices)
+        if ok:
+            self.save()
+        return ok
+
+    def set_device_groups(self, device_id: str, groups,
+                          devices=None) -> list[str]:
+        """设置某台设备的分组并保存（未定义的分组名自动新建）。"""
+        from adbinstall.core import groups as _groups
+        if self._core is None:
+            return []
+        out = _groups.set_device_groups(self._core, device_id, groups, devices)
+        self.save()
+        return out
+
+    def apply_device_groups(self, devices) -> list:
+        """按 settings 的映射回填各 DeviceInfo.groups（刷新后调用）。"""
+        from adbinstall.core import groups as _groups
+        if self._core is None:
+            return list(devices)
+        return _groups.apply_groups_to_devices(self._core, list(devices))
+
 
 settings = QtSettings()
+
+
+# v4 M4：设备分组的模块级入口（转发到 settings；dialogs/main_window 只调这里）。
+def list_device_groups() -> list[str]:
+    return settings.list_device_groups()
+
+
+def add_device_group(name: str) -> bool:
+    return settings.add_device_group(name)
+
+
+def rename_device_group(old: str, new: str, devices=None) -> bool:
+    return settings.rename_device_group(old, new, devices)
+
+
+def delete_device_group(name: str, devices=None) -> bool:
+    return settings.delete_device_group(name, devices)
+
+
+def set_device_groups(device_id: str, groups, devices=None) -> list[str]:
+    return settings.set_device_groups(device_id, groups, devices)
+
+
+def apply_device_groups(devices) -> list:
+    return settings.apply_device_groups(devices)
 
 # ---------------------------------------------------------------------------
 # 通用工具（优先用核心 utils；只保留纯工具函数级 fallback）
@@ -574,22 +655,9 @@ def uninstall_app(device_id: str, package: str) -> tuple[bool, str]:
 # ---------------------------------------------------------------------------
 # FTP 扫描 / 端点 / 测试连接
 # ---------------------------------------------------------------------------
-_SOCKET_WARMED_UP = False
-
-
-def _warm_up_socket() -> None:
-    """实测：扫描线程池里第一次调 socket.create_connection 会懒加载
-    encodings（getaddrinfo），若撞上主线程 GC 会段错误；先在调用线程
-    解析一次，把导入提前做掉（只做一次，失败也不影响扫描）。"""
-    global _SOCKET_WARMED_UP
-    if _SOCKET_WARMED_UP:
-        return
-    _SOCKET_WARMED_UP = True
-    try:
-        import socket
-        socket.getaddrinfo("127.0.0.1", 2121)
-    except Exception:
-        pass
+# M2 v4：socket 预热已下沉到核心 adbinstall.ftp.scanner.warm_up_socket()，
+# Qt 侧的单侧预热（原 _warm_up_socket）已删除——Tk/CLI 走同一核心入口即受益，
+# 这里不再重复预热。
 
 
 def scan_subnet(subnet: str, ports: tuple[int, ...] = (2121, 21),
@@ -597,11 +665,98 @@ def scan_subnet(subnet: str, ports: tuple[int, ...] = (2121, 21),
                 cancel_event=None, on_result=None, on_progress=None,
                 adb_devices: list | None = None):
     """核心扫描（on_result 收批量 list）。"""
-    _warm_up_socket()
     return _ftp_scanner.scan_subnet(
         subnet, ports=ports, workers=workers, tcp_timeout=tcp_timeout,
         cancel_event=cancel_event, on_result=on_result,
         on_progress=on_progress, adb_devices=adb_devices)
+
+
+# P1-1（M9）：扫描缓存落盘位置（测试可覆盖，与 PRESETS_PATH/HISTORY_PATH 同模式）。
+SCAN_CACHE_PATH: Path | None = None
+
+
+def _scan_cache_path() -> Path:
+    return SCAN_CACHE_PATH or (_settings_dir() / "ftp_scan_cache.json")
+
+
+def scan_with_cache(subnet: str, ports: tuple[int, ...] = (2121, 21),
+                    workers: int = 64, tcp_timeout: float = 0.5,
+                    cancel_event=None, on_result=None, on_progress=None,
+                    adb_devices: list | None = None):
+    """P1-1：两段扫描——先快速确认缓存里的 IP（经 on_result 先回传），
+    再全扫补新设备；缓存落盘到设置目录（ftp_scan_cache.json），
+    TTL 取核心 Settings.scan_cache_ttl_seconds（默认 600 秒）。"""
+    from adbinstall.ftp.scanner import ScanCache
+    from adbinstall.ftp.scanner import scan_with_cache as _core_scan_with_cache
+    ttl = int(settings.get("scan_cache_ttl_seconds", 600) or 600)
+    cache = ScanCache(cache_file=_scan_cache_path(), ttl_seconds=ttl)
+    return _core_scan_with_cache(
+        subnet, cache, ports=ports, workers=workers, tcp_timeout=tcp_timeout,
+        cancel_event=cancel_event, on_result=on_result,
+        on_progress=on_progress, adb_devices=adb_devices)
+
+
+def storage_precheck_parallel(devices, apks, timeout: float = 5.0) -> list[str]:
+    """P1-5：存储空间预检（并行、每台 5 秒超时、查不到放行）。
+
+    先用线程池并行查每台 ADB 设备的剩余空间（每台超时 5 秒，超时/查不到
+    记 None），再把查到的值喂给核心 storage_precheck（它只拦截“明显不够”，
+    free 为 None 时放行）。FTP 设备没有 adb df，不参与预检。
+    """
+    adb_devs = []
+    for d in devices or []:
+        ct = str(getattr(getattr(d, "connection_type", None), "value",
+                         getattr(d, "connection_type", ""))).upper()
+        if ct != "FTP_ONLY":
+            adb_devs.append(d)
+    if not adb_devs:
+        return []
+    sel_apks = [a for a in (apks or []) if getattr(a, "is_selected", True)]
+    if sum(getattr(a, "file_size", 0) or 0 for a in sel_apks) <= 0:
+        return []
+    try:
+        client = _adb_client.AdbClient(adb_path=find_adb())
+    except Exception:
+        return []
+    free: dict[str, int | None] = {}
+
+    def _fetch(dev):
+        try:
+            return client.free_space_bytes(dev.id, timeout=timeout)
+        except Exception:
+            return None
+
+    with ThreadPoolExecutor(max_workers=max(1, len(adb_devs))) as ex:
+        futs = {ex.submit(_fetch, d): d for d in adb_devs}
+        for fut, dev in futs.items():
+            try:
+                free[dev.id] = fut.result(timeout=timeout)
+            except Exception:
+                free[dev.id] = None
+    return _install_engine.storage_precheck(
+        adb_devs, apks, free_space_fn=lambda dev: free.get(dev.id))
+
+
+def get_free_space(device_id: str) -> int | None:
+    """P2-13 free_space 动作：查一台设备的剩余空间（字节），查不到返回 None。"""
+    try:
+        client = _adb_client.AdbClient(adb_path=find_adb())
+        return client.free_space_bytes(device_id, timeout=5.0)
+    except Exception:
+        return None
+
+
+def list_remote_dir(endpoint, remote_dir: str = "") -> list[dict]:
+    """S2：列出设备 FTP 远程目录（核心 FtpConnection.list_remote_dir：
+    MLSD -> NLST 回落）。endpoint 可传面板 dict 或 FtpEndpoint；
+    remote_dir 为空时用端点自带的 remote_dir。失败时抛异常（调用方回落手填）。"""
+    from adbinstall.ftp.client import FtpConnection
+    ep = endpoint if hasattr(endpoint, "host") else ftp_endpoint_from_ui_dict(endpoint)
+    conn = FtpConnection(ep)
+    try:
+        return conn.list_remote_dir(remote_dir or ep.remote_dir or "")
+    finally:
+        conn.close()
 
 
 def probe_ftp(host: str, ports: tuple[int, ...] = (2121, 21)) -> dict | None:
@@ -702,10 +857,18 @@ def make_adb_engine(options: dict, on_task, on_log, on_engine):
         on_task=on_task, on_log=on_log, on_engine=on_engine)
 
 
-def make_ftp_engine(endpoints: dict, ftp_parallel: int, on_task, on_log, on_engine):
+def make_ftp_engine(endpoints: dict, ftp_parallel: int, on_task, on_log, on_engine,
+                    speed_limit_mbps: float | None = None):
+    """P2-12：限速默认取核心 Settings.ftp_speed_limit_mbps（MB/s，0=不限）。"""
+    if speed_limit_mbps is None:
+        try:
+            speed_limit_mbps = float(settings.get("ftp_speed_limit_mbps", 0) or 0)
+        except (TypeError, ValueError):
+            speed_limit_mbps = 0.0
     return _ftp_engine.FtpPushEngine(
         endpoints=endpoints, ftp_parallel=ftp_parallel,
-        on_task=on_task, on_log=on_log, on_engine=on_engine)
+        on_task=on_task, on_log=on_log, on_engine=on_engine,
+        speed_limit_mbps=speed_limit_mbps)
 
 
 def build_tasks(devices, apks, mode) -> list:
@@ -765,6 +928,11 @@ def export_results_log(tasks, path) -> Path:
         lines.append("")
     path.write_text("\n".join(lines), encoding="utf-8")
     return path
+
+
+def export_results_html(tasks, path) -> Path:
+    """HTML 汇总报告（M6）：单文件、内联样式，每台设备一行，失败标红。"""
+    return _export_mod.export_html(tasks, path)
 
 
 # ---------------------------------------------------------------------------
@@ -852,6 +1020,11 @@ def _history_key(run: dict):
 
 def list_history(limit: int = 100) -> list[dict]:
     return _history_store().list_runs(limit=limit)
+
+
+def latest_history() -> dict | None:
+    """S6：最新一条历史记录（按时间倒序第一条），没有返回 None。"""
+    return _history_store().recent()
 
 
 def delete_history_entry(rec) -> bool:

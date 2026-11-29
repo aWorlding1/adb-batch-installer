@@ -18,6 +18,8 @@ from PySide6.QtWidgets import (
 )
 
 from . import core_adapter as core
+from .dialogs import ApkDetailsDialog
+from ..apk.splits import APK_ADD_EXTENSIONS
 
 EMPTY_APK = "把 APK 文件或文件夹拖到这里，也可以点‘添加文件’。支持一次添加多个。"
 
@@ -77,9 +79,14 @@ class _ApkRow(QWidget):
             sub = (f"{info.package_name or '包名未知'} · "
                    f"{core.format_size(info.file_size)}"
                    + (f" · 最低 Android {info.min_sdk}" if info.min_sdk else ""))
+            # M8：分包行打标记
+            if info.is_split:
+                sub += f" · 分包（.{info.split_kind or 'apks'}）"
         elif info is not None and info.parse_status == "FAILED":
             title = name
             sub = f"无法解析 · {core.format_size(info.file_size)}"
+            if info.is_split:
+                sub += f" · 分包（.{info.split_kind or 'apks'}）"
         else:  # 解析中
             title = name
             sub = "解析中…"
@@ -97,6 +104,11 @@ class _ApkRow(QWidget):
             text.addWidget(cmp_lbl)
         if grey_note:
             note_lbl = QLabel(grey_note)
+            note_lbl.setStyleSheet("color: #E8590C; font-size: 12px;")
+            text.addWidget(note_lbl)
+        elif info is not None and info.is_split:
+            # M8：分包提示行（不拦安装，装时缺 bundletool 会在结果里明说）
+            note_lbl = QLabel("分包文件，需 bundletool 才能安装")
             note_lbl.setStyleSheet("color: #E8590C; font-size: 12px;")
             text.addWidget(note_lbl)
         elif info is not None and info.parse_status == "FAILED":
@@ -181,6 +193,12 @@ class ApkListPanel(QFrame):
         self.remove_btn.setObjectName("smallButton")
         self.remove_btn.clicked.connect(self._remove_checked)
         toolbar.addWidget(self.remove_btn)
+        # M7：详情按钮（与双击行等价，二选一都可用；入口写在按钮文案旁的提示里）
+        self.details_btn = QPushButton("详情")
+        self.details_btn.setObjectName("smallButton")
+        self.details_btn.setToolTip("查看选中 APK 的详情（双击行也可以）")
+        self.details_btn.clicked.connect(self._show_details_for_current)
+        toolbar.addWidget(self.details_btn)
         self.clear_skips_btn = QPushButton("清除跳过（0）")
         self.clear_skips_btn.setObjectName("smallButton")
         self.clear_skips_btn.clicked.connect(self.clear_skips_requested.emit)
@@ -196,6 +214,8 @@ class ApkListPanel(QFrame):
 
         self.list = QListWidget()
         self.list.itemClicked.connect(self._on_item_clicked)
+        # M7：双击行打开 APK 详情弹窗（与工具栏“详情”按钮等价）
+        self.list.itemDoubleClicked.connect(self._on_item_double_clicked)
         root.addWidget(self.list, 1)
 
         self.empty_lbl = QLabel(EMPTY_APK)
@@ -214,7 +234,8 @@ class ApkListPanel(QFrame):
         added, dup, ignored = 0, 0, 0
         new_paths: list[str] = []
         for p in paths:
-            if not p.lower().endswith(".apk"):
+            # M8：分包容器（.apks/.xapk/.apkm）与普通 .apk 一起接受
+            if not p.lower().endswith(APK_ADD_EXTENSIONS):
                 ignored += 1
                 continue
             norm = str(Path(p).resolve()) if Path(p).exists() else p
@@ -434,6 +455,31 @@ class ApkListPanel(QFrame):
         if widget is None:
             return
         widget.checkbox.setChecked(not widget.checkbox.isChecked())
+
+    # -- M7 APK 详情 ---------------------------------------------------------
+    def _show_details(self, path: str) -> None:
+        """打开指定 APK 的详情弹窗。解析中（info 为 None）时用占位信息打开，
+        8 项里未知项显示“未知”/“签名未知”，不阻塞。"""
+        if path not in self.items:
+            return
+        info = self._info_or_placeholder(path)
+        dlg = ApkDetailsDialog(self, info)
+        dlg.exec()
+
+    def _show_details_for_current(self) -> None:
+        """工具栏“详情”按钮：对当前行打开详情；无选中行时状态栏提示。"""
+        item = self.list.currentItem()
+        if item is None:
+            self.set_status("请先点选一个 APK，再点“详情”（或双击该行）。")
+            return
+        widget = self.list.itemWidget(item)
+        if widget is not None:
+            self._show_details(widget.path)
+
+    def _on_item_double_clicked(self, item: QListWidgetItem) -> None:
+        widget = self.list.itemWidget(item)
+        if widget is not None:
+            self._show_details(widget.path)
 
     def _on_checkbox(self, path: str, checked: bool) -> None:
         if path in self.items:

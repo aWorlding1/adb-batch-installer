@@ -132,6 +132,25 @@ def translate(raw: str | None, mode: str = "ADB") -> tuple[str, str]:
     return _GENERIC["ADB"]
 
 
+def failure_action(raw: str | None, mode: str = "ADB") -> tuple[str, str]:
+    """P2-13：失败行的一键动作。返回 (action, 人话按钮文案)，无推荐动作时
+    返回 ("none", "")。ADB 走核心 errors.translate_install_failure 的
+    action/action_label；FTP 传输类失败默认“重试”，空间不足给 free_space。"""
+    m = str(mode).upper()
+    if m == "FTP":
+        low = (raw or "").lower()
+        if "no space" in low or "空间不足" in low:
+            return "free_space", "查看剩余空间并清理"
+        return "retry", "重试"
+    if _CORE_OK:
+        try:
+            exc = _core_install(raw or "")
+            return exc.action, exc.action_label
+        except Exception:
+            pass
+    return "switch_ftp", "改用 FTP 推包"
+
+
 def translate_with_code(raw: str | None, mode: str = "ADB") -> tuple[str, str, str]:
     """返回 (人话原因, 下一步, Failure CODE)。"""
     reason, nxt = translate(raw, mode)

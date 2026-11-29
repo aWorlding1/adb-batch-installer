@@ -1,9 +1,9 @@
-# ADB 批量安装工具 v3
+# ADB 批量安装工具 v4
 
 把一批 APK 装到一批手机上。两种办法：**ADB 安装**（装完即用）和
 **FTP 推包**（把 APK 传到手机上，再在手机上手动点安装）。
 
-> 当前状态：v3 功能已实现，但**本机无真机实测**。安装、配对、FTP 扫描、
+> 当前状态：v4 功能已实现，但**本机无真机实测**。安装、配对、FTP 扫描、
 > 推送全流程，以及 MT 管理器的菜单名、FTP 默认端口等细节，均以实测为准
 > （见“已知限制”和“真机未测声明”）。
 
@@ -20,33 +20,39 @@
 - **失败处理**：错误翻译表（人话原因 + 下一步）、仅重试失败项、单行重试、
   失败行“一键改用 FTP 传包”、撤销移除、导出 CSV / 日志、应用内日志抽屉。
 
-### v3 新功能
+### v4 新功能
 
-以下为 v3 版本的功能清单；Tk 版只保证其中最小可用版（M2 / M3 / M4 / M5 /
-M6 / M8 / M10 的 Tk 最小可用版已实现，见各条；M1 核对、M9 缓存复用核心能力）。
-- **M1 装后逐台核对版本**：安装成功后调 `dumpsys` 查设备上的版本，与 APK
-  比对，标记 ✓ 已验证 / ⚠ 版本不符 / ? 无法验证；核对失败不改“成功”状态。
-- **M2 批次预设（一键复跑）**：把一次运行存成预设（设备按 id 匹配、APK 按
-  包名 + 版本码匹配、安装选项 + 模式），首页预设下拉 + “保存为预设”，
-  缺失项会列出来，不静默跳过。
-- **M3 混合批次**：同一批里 ADB 设备走 ADB、FTP 设备走 FTP，按设备来源
-  自动分流；汇总时成功数和已送达数分开计，绝不混淆。
-- **M4 设备上已装版本对比**：查选中 APK 对应包名在各设备上的已装版本，
-  显示“设备上 8.0.54 → 要装 8.0.55”（升级 / 相同 / 降级 / 未安装）。
-- **M5 安装历史**：每次运行自动记一条（时间、模式、设备、APK、成功 / 已送达 /
-  失败 / 跳过、耗时），保留 90 天；历史页可筛选、可重跑、可导出。
-- **M6 卸载旧版再装**：签名冲突 / 降级被拒的失败行提供“卸载旧版再装”，
-  执行前二次确认（明写“会丢失该应用在设备上的数据”），只对点中的那一行生效。
-- **M7 APK 图标渲染**（Qt 版）：列表行显示 APK 图标，解析失败显示默认占位。
-- **M8 按设备汇总视图**：结果区“按设备汇总 / 按任务列表”切换；汇总视图每台
-  设备一行（装了几个、成功几个、失败几个、缺了哪个包），失败设备排前面标红。
-- **M9 扫描结果缓存 + 增量重扫**（核心层）：扫描结果缓存 10 分钟，“重新扫描”先快速确认
-  缓存里的 IP，再后台全扫补新的。
-- **M10 暂停 / 续跑**：进行中点“暂停”，在跑的任务跑完当前这一个后停住，
-  排队的保持等待；点“继续”接着跑。取消是“不要了”（进行中的任务会被中断，
-  排队的标“已跳过”），暂停是“等一下”，两者语义不同。
-- **取消语义统一**：保留真取消；“进行中的任务会被中断，排队的标‘已跳过’”，
-  界面文案与代码一致。
+以下为 v4 版本的功能清单（v3 的 10 项沿用，见下）。
+- **M1 Windows 打包真正跑通 + 便携版 ZIP**：`adb_installer.spec` 已在
+  Linux 上实际跑通（见“打包”一节），exe 带应用图标与版本信息（4.0.0）；
+  产物再打 ZIP 即便携版（解压即用，不用装 Python）。**Windows 打包待真机验证**。
+- **M2 扫描段错误根因修复**：socket/编码导入预热下沉到核心扫描器，
+  Qt/Tk/命令行三路走同一入口自动受益；连续扫描 50 次不崩（回归测试覆盖）。
+- **M3 Qt/Tk 预设与历史统一存储**：两边共用同一份 `presets.json` /
+  `history.json`（Qt 存的预设 Tk 能看到，反之亦然）；首次启动自动把
+  `tk_state.json` 里的旧预设/历史迁移进来（去重、幂等，旧文件改名 `.bak`）。
+- **M4 设备分组/标签**：设备可进 0~n 个组；设备区按分组折叠显示、按组全选；
+  预设支持按分组匹配设备（分组内设备增减后复跑不用改预设）。
+- **M5 命令行/静默模式**：`python run.py --preset 门店标配 --headless`
+  不开界面直接跑预设，退出码 0 全成功 / 1 有失败 / 2 预设或设备缺失；
+  静默模式下卸载、降级一律跳过并记日志，绝不执行。另有 `--list-presets`。
+- **M6 HTML 汇总报告导出**：导出时可选 HTML（单文件、内联样式，不依赖
+  外部文件）：每台设备一行（装了几个/成功几个/缺了哪个/失败原因），失败标红。
+- **M7 APK 详情弹窗**：点 APK 行看详情：包名、版本、版本码、最低/目标 SDK、
+  大小、签名 SHA-256（解析 `META-INF/*.RSA`，不用 `apksigner`）、权限前 10、
+  架构；签名解析失败写“签名未知”，不拦安装；详情里可复制包名/签名。
+- **M8 分包格式检测与安装**：`.apks/.xapk/.apkm` 或 zip 内含多个 split APK
+  即识别为分包并提示；本机有 `bundletool` 就调它安装，没有就明确说缺什么、
+  去哪下（给下载链接），绝不假装能装。
+- **M9 USB 插拔自动刷新**：`adb track-devices` 后台监听，插拔自动刷新列表，
+  不重置选中和备注；**默认关闭**，在设置里开。
+- **M10 跟随系统深浅主题**：设置里加“跟随系统”选项，系统切深色应用跟着切；
+  手动浅色/深色保留，点顶栏按钮切换即离开跟随模式。
+
+v3 已有功能（沿用）：M1 装后逐台核对版本、M2 批次预设、M3 混合批次、
+M4 已装版本对比、M5 安装历史（90 天）、M6 卸载旧版再装、M7 APK 图标渲染、
+M8 按设备汇总视图、M9 扫描缓存、M10 暂停/续跑；另有存储空间预检、失败自动
+分类、单任务取消、FTP 远程目录浏览、FTP 限速、结果表/日志搜索、重跑上次。
 
 ## 怎么运行
 
@@ -61,6 +67,23 @@ python run.py
 - 也可以直接 `python -m adbinstall`。
 
 Python 需要 3.11 以上。Tk 模式零第三方依赖。
+
+## 命令行 / 静默模式（v4 M5）
+
+```bat
+python run.py --preset 门店标配 --headless
+python run.py --preset 门店标配 --headless --log logs/headless.log
+python run.py --list-presets
+python run.py --help
+```
+
+- `--preset <名> --headless`：不开界面直接跑预设，跑完退出。
+  退出码：0 全成功；1 有失败或有任务被跳过；2 预设或设备缺失。
+- 日志默认写 `logs/headless-YYYYMMDD_HHMMSS.log`，含人可读汇总。
+- 安全红线：静默模式下卸载、降级、卸载重装一律跳过该任务并记日志，
+  绝不执行；缺失的设备/APK 记日志并跳过，不静默装错。
+- 限制：静默模式的设备只来自 ADB 刷新（`adb devices`）；预设里含
+  FTP 专属设备时会被判缺失（记日志、退出码 2），FTP 预设静默跑暂不支持。
 
 ## adb 怎么获取 / 设置路径
 
@@ -140,8 +163,8 @@ FTP 模式的成功状态写的是 **“已送达，待手动安装”**（琥�
 
 ### 混合批次
 
-ADB 设备和 FTP 设备可以同时选中，点一次开始：先跑 ADB 阶段，再跑 FTP
-阶段。汇总条把成功数和已送达数分开写，例如
+ADB 设备和 FTP 设备可以同时选中，点一次开始：两组并行跑（ADB 组走 ADB、
+FTP 组走 FTP）。汇总条把成功数和已送达数分开写，例如
 “完成：6 成功 · 4 已送达 · 1 失败 · 0 已跳过”。
 
 ## 局域网 FTP 扫描怎么用
@@ -159,10 +182,10 @@ ADB 设备和 FTP 设备可以同时选中，点一次开始：先跑 ADB 阶段
 
 ## 预设与历史
 
-- **预设**：Qt 版保存在设置目录旁的 `presets.json`，Tk 版保存在同目录的
-  `tk_state.json`，两者不互通；存的是设备 id、APK 包名 + 版本码、安装选项和模式，不存 APK 文件本身，
+- **预设**：Qt 与 Tk 共用同一份 `presets.json`（设置目录旁，v4 M3 已统一），
+  存的是设备 id、APK 包名 + 版本码、安装选项和模式，不存 APK 文件本身，
   更不存任何密码。应用预设时按包名匹配 APK，文件换了文件夹也能找到；
-  找不到的设备 / APK 会列出来，不静默跳过。
+  找不到的设备 / APK 会列出来，不静默跳过。预设也支持按设备分组匹配。
 - **历史**：每次运行结束自动记一条，保留 90 天（最多 100 条），只存元数据
   （时间、模式、设备、APK、结果、耗时），不存 APK 文件与密码。
   历史页点“重跑这批”可原样再跑一次。
@@ -176,13 +199,17 @@ ADB 设备和 FTP 设备可以同时选中，点一次开始：先跑 ADB 阶段
 - **真机未测声明**：安装、配对、FTP 扫描、推送全流程，以及 MT 管理器
   端口 / 菜单、`SIZE` / `REST` 支持情况，均未在真机上实测过。
   本工具在 Windows 真机上的表现以实测为准。
+- **v4 新增能力同样未在真机实测**：分包安装（`bundletool` 在各厂商 ROM
+  上的表现）、USB 插拔自动刷新（多 adb 混用时的行为，默认关闭就是为此）、
+  签名解析在加固包/厂商包上的覆盖率、Windows 打包产物在干净 Windows 上
+  的启动与 Defender 拦截。以上均以实测为准，不要当成已验证。
 - **MT 管理器细节待实测确认**：FTP 入口菜单名（“FTP 服务”还是
   “远程管理”）、默认端口是否为 2121、是否支持断点续传（取决于
   服务端是否支持 `REST`），都以实测为准；若默认值不对，改设置里
   的端口即可，不用改交互。
 - **Tk 版限制**：不支持拖拽 APK 进窗口（请用“添加文件 / 添加目录”
   按钮）、不显示 APK 图标、不显示行内进度条（FTP 只显示百分比文字）、
-  深色模式为简化版（只换表格与背景色）；Tk 版的 v3 新功能只保证最小可用，
+  深色模式为简化版（只换表格与背景色）；Tk 版的 v4 新功能只保证最小可用，
   不与 Qt 版功能对等。想用完整版请装 PySide6。
 - **FTP 推包后设备端到底装没装上，电脑端无法知道**（这是 FTP 模式本身
   的限制，不是 bug）。同一台设备同时有 ADB 时，可在跑完后用“装后核对”
@@ -216,19 +243,76 @@ FTP 是明文传输，只在家庭 / 公司局域网用，不要在公共 WiFi �
 
 ## 打包
 
-Windows 打包机上：
+### 便携版 ZIP（解压即用，不用装 Python）
+
+打包产物 `dist/adb-installer/` 再打一个 ZIP，就是便携版。ZIP 内容：
+
+```
+adb-installer/                 ← 解压后双击里面的 adb-installer(.exe)
+├── adb-installer[.exe]       ← 主程序（Windows 下是 adb-installer.exe）
+├── README.md                 ← 本文件（启动说明、adb 获取办法、常见问题）
+├── _internal/                ← Qt 运行库与程序模块，不要动、不要删
+└── platform-tools/           ← 空目录占位；把 adb.exe 放这里即可
+                                （不捆绑 adb：许可与更新节奏独立）
+```
+
+Windows 上解压后双击 `adb-installer.exe` 即用。首次运行被 Windows
+Defender 拦截时点“更多信息 → 仍要运行”（无代码签名时）。
+
+### Windows 打包（在 Windows 打包机上跑）
 
 ```bat
 pip install pyinstaller PySide6
 pyinstaller adb_installer.spec
+mkdir dist\adb-installer\platform-tools
+copy README.md dist\adb-installer\README.md
 ```
 
-产物在 `dist/adb-installer/`（onedir）。不捆绑 adb：把 `adb.exe` 放到
-产物旁的 `platform-tools/` 里即可。首次运行被 Windows Defender 拦截时点
-“更多信息 → 仍要运行”（无代码签名时）。
+产物在 `dist/adb-installer/`（onedir 文件夹版，不捆绑 adb）。exe 带应用
+图标（`assets/app.ico`）与版本信息（`assets/version_info.txt`，
+FileVersion / ProductVersion 4.0.0），任务栏和文件管理器里不再是默认图标。
 
-> 注意：`adb_installer.spec` 尚未在 Windows 打包机上实际跑过，只做了语法
-> 检查；跑通之前不要当成已验证。
+> **Windows 打包待真机验证**：以上 Windows 步骤与 icon / version-file
+> 尚未在 Windows 打包机 / 干净 Windows 上实际跑过。spec 里 icon 与
+> version-file 已做条件判断（只在 Windows 下生效），但在干净 Windows 上
+> 双击启动、Defender 拦截、Qt 运行库体积这三项（v4-features.md §5 第 4 条），
+> 必须以干净机实测为准，跑通之前不要当成已验证。
+
+### Linux 打包（已验证，2026-11-29）
+
+本机（Linux，Python 3.12.3）已实际跑通：
+
+```bash
+~/workspace/.venv-v4/bin/pyinstaller adb_installer.spec
+mkdir -p dist/adb-installer/platform-tools
+cp README.md dist/adb-installer/README.md
+```
+
+环境：PyInstaller 6.22.3、PySide6 6.12.0。产物 `dist/adb-installer/`
+约 183MB（Qt 运行库占大头），`adb-installer` 为 ELF 可执行文件，
+`QT_QPA_PLATFORM=offscreen timeout 15 ./adb-installer --help` 验证：
+`--help` 正常打印并退出码 0；无参数启动时主界面已启动、15 秒仍在运行未闪退，
+标准输出只有一条 Qt locale 警告（`Detected locale "C" ... switched to
+"C.UTF-8"`），无“核心模块缺失”、无 Tk 降级。
+
+两点打包后手工步骤不可省（PyInstaller 6 的 onedir 行为所致）：
+- `platform-tools/` 空目录占位要手工建：PyInstaller 不收空目录；
+- `README.md` 要手工拷到产物根目录：`datas` 里的文件会被收进
+  `_internal/`，用户解压后第一眼看不到。
+
+### Linux 打包产物与 Windows 打包产物的区别
+
+| | Linux 产物 | Windows 产物 |
+|---|---|---|
+| 主程序 | `adb-installer`（ELF，无后缀） | `adb-installer.exe` |
+| 图标 | 无（ELF 不嵌 ico；`assets/app.ico` 只在 Windows 下生效） | exe 带 `assets/app.ico` 图标 |
+| 版本信息 | 无（`version-file` 只在 Windows 下生效；版本号以 `adbinstall/__init__.py` 的 `__version__` = 4.0.0 为准） | exe 属性里有 FileVersion / ProductVersion 4.0.0 |
+| adb 占位 | 同样是空 `platform-tools/`，放 Linux 版 `adb` 可执行文件 | 同样是空 `platform-tools/`，放 `adb.exe` |
+| 系统依赖 | 需本机装 Qt 依赖库（如 `libEGL.so.1`，缺了会在启动时报 `PySide6 未安装` 并降级 Tk；本机验证时用 `apt-get install libegl1` 补过） | Qt 运行库全在 `_internal/` 里，不依赖系统库 |
+| 验证状态 | **已验证**（见上） | **待真机验证**（见上） |
+
+版本号唯一来源是 `adbinstall/__init__.py` 的 `__version__`（4.0.0）；
+`assets/version_info.txt` 里的 FileVersion / ProductVersion 改版时要同步改。
 
 ## 贡献方式
 

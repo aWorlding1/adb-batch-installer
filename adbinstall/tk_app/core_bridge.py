@@ -11,8 +11,10 @@
   缺任何一个模块/名字就弹框说明并退出，绝不静默降级、绝不用本地
   手写逻辑顶替核心（P1-7 已修：parse_apk_file / load_ftp_endpoints /
   save_ftp_endpoints / export_results_csv 的本地 fallback 已全部删除）。
-- Tk 自有状态（预设 / 历史 / “不再提示”）存在设置目录旁的
+- Tk 自有状态（仅 Tk 专属项，如“不再提示”）存在设置目录旁的
   tk_state.json 里，与核心 settings.json 分开，不污染核心设置。
+  预设 / 历史走核心存储（见本模块“预设 / 历史统一存储”一节），与
+  Qt 共用同一份 presets.json / history.json。
 线程规则：本模块只在工作线程里调核心 / 发事件到 queue；绝不在
 工作线程里碰任何 tkinter 控件。界面侧用 queue.Queue + after() 轮询。
 """
@@ -53,13 +55,15 @@ _OPTIONAL = {
     "adbinstall.apk.parser": ["parse_apk"],
     "adbinstall.core.device_manager": ["DeviceManager"],
     "adbinstall.core.install_engine": ["InstallEngine", "InstallOptions",
-                                       "build_tasks", "precheck"],
+                                       "build_tasks", "precheck",
+                                       "storage_precheck"],
     "adbinstall.core.ftp_engine": ["FtpPushEngine"],
     "adbinstall.core.events": ["TaskEvent", "LogEvent", "EngineEvent"],
     "adbinstall.core.export": ["export_csv"],
     "adbinstall.core.pairing": ["pair_wifi", "auto_connect_after_pair",
                                 "validate_pair_inputs"],
-    "adbinstall.ftp.scanner": ["scan_subnet", "local_subnet", "local_ip"],
+    "adbinstall.ftp.scanner": ["scan_subnet", "scan_with_cache", "ScanCache",
+                               "local_subnet", "local_ip"],
     "adbinstall.ftp.client": ["FtpConnection"],
     "adbinstall.ftp.endpoints": ["load_endpoints", "save_endpoints"],
     "adbinstall.adb.client": ["AdbClient"],
@@ -276,19 +280,18 @@ def scan_subnet_thread(network_text: str, port: int,
                        event_q: "queue.Queue[dict]",
                        cancel: threading.Event,
                        workers: int = 64, tcp_timeout: float = 0.5,
-                       adb_devices: list | None = None) -> None:
-    """调核心扫描器。回调全部翻译成 queue 事件。
+                       adb_devices: list | None = None,
+                       cache_path: "Path | str | None" = None,
+                       cache_ttl_seconds: int = 600) -> None:
+    """调核心扫描器（P1-1：走 scan_with_cache，不再全扫）。
 
-    落地签名（ftp/scanner.py）：
-    scan_subnet(subnet, ports=(2121, 21), workers=64, tcp_timeout=0.5,
-                cancel_event, on_result, on_progress, adb_devices=None,
-                batch_size=10, batch_interval=0.2) -> list[FtpScanResult]
-    - on_result 收到的是一批结果（list[FtpScanResult]），每攒 10 条或 0.2 秒发一次；
-    - on_progress(scanned, total, found) 三个参数；
-    - 传 adb_devices 后核心直接填 matched_device_id（展示层关联）。
+    缓存文件落盘到设置目录（与 Qt 同一目录、同一文件名
+    ftp_scan_cache.json，见 scan_cache_path）；第二次扫描先回传缓存里
+    已确认的设备，再全扫补新设备。缓存绝不代替全扫。
+    回调全部翻译成 queue 事件（与原来 scan_subnet 版事件形状一致）。
     """
-    scan_subnet = _optional("adbinstall.ftp.scanner", "scan_subnet")
-    if scan_subnet is None:
+    scan_with_cache = _optional("adbinstall.ftp.scanner", "scan_with_cache")
+    if scan_with_cache is None:
         event_q.put({"kind": "core_missing", "what": "ftp/scanner.py",
                      "detail": "局域网 FTP 扫描核心不可用（ftp/scanner.py 缺失或加载失败），"
                                "暂不能扫描。请先用“手动添加 FTP 设备”。"})
@@ -315,10 +318,12 @@ def scan_subnet_thread(network_text: str, port: int,
 
     try:
         ports = (port, 21) if port != 21 else (21,)
-        scan_subnet(network_text, ports=ports, workers=workers,
-                    tcp_timeout=tcp_timeout, cancel_event=cancel,
-                    on_result=_on_result, on_progress=_on_progress,
-                    adb_devices=adb_devices)
+        cache = scan_cache(cache_path=cache_path,
+                           ttl_seconds=cache_ttl_seconds)
+        scan_with_cache(network_text, cache, ports=ports, workers=workers,
+                        tcp_timeout=tcp_timeout, cancel_event=cancel,
+                        on_result=_on_result, on_progress=_on_progress,
+                        adb_devices=adb_devices)
         event_q.put({"kind": "scan_done", "found": found_count[0],
                      "scanned": len(hosts),
                      "elapsed": time.monotonic() - started,
@@ -326,6 +331,36 @@ def scan_subnet_thread(network_text: str, port: int,
     except Exception as exc:  # noqa: BLE001
         event_q.put({"kind": "scan_error",
                      "detail": f"扫描核心调用失败（API 可能与文档约定不一致）：{exc}"})
+
+
+# ---------------------------------------------------------------------------
+# M9 扫描缓存：缓存文件与 Qt 同一目录、同一文件名
+# ---------------------------------------------------------------------------
+SCAN_CACHE_PATH: Path | None = None   # 测试可覆盖：指向临时 ftp_scan_cache.json
+
+
+def scan_cache_path(settings_path: Path | None = None,
+                    cache_path: "Path | str | None" = None) -> Path:
+    """扫描缓存文件路径：设置目录下的 ftp_scan_cache.json（与 Qt 同一份文件）。"""
+    if cache_path is not None:
+        return Path(cache_path)
+    if SCAN_CACHE_PATH is not None:
+        return Path(SCAN_CACHE_PATH)
+    if settings_path:
+        return Path(settings_path).parent / "ftp_scan_cache.json"
+    from ..config import default_settings_dir
+
+    return default_settings_dir() / "ftp_scan_cache.json"
+
+
+def scan_cache(settings_path: Path | None = None,
+               cache_path: "Path | str | None" = None,
+               ttl_seconds: int = 600):
+    """核心 ScanCache（落盘到 ftp_scan_cache.json，TTL 默认 600 秒）。"""
+    from ..ftp.scanner import ScanCache
+
+    return ScanCache(cache_file=scan_cache_path(settings_path, cache_path),
+                     ttl_seconds=ttl_seconds)
 
 
 # ---------------------------------------------------------------------------
@@ -418,8 +453,12 @@ def uninstall_thread(adb_path: str, device_id: str, package: str,
 
 
 # ---------------------------------------------------------------------------
-# Tk 自有状态：预设 / 历史 / “不再提示”（存在设置目录旁的 tk_state.json，
-# 与核心 settings.json 分开；密码绝不进这里）。
+# Tk 自有状态：只剩 Tk 专属项（如“不再提示”），存在设置目录旁的
+# tk_state.json 里，与核心 settings.json 分开，不污染核心设置。
+# 预设 / 历史（v4 M3）不再存这里：Tk 与 Qt 共用核心
+# core/presets.py（presets.json）与 core/history.py（history.json），
+# 见下节“预设 / 历史统一存储”；旧 tk_state.json 里的预设/历史由
+# migrate_legacy_tk_state() 在首次启动时迁进核心文件。
 # ---------------------------------------------------------------------------
 def tk_state_path(settings_path: Path | None = None) -> Path:
     if settings_path:
@@ -452,10 +491,323 @@ def save_tk_state(state: dict, settings_path: Path | None = None) -> None:
 
 def prune_history(history: list[dict], keep_days: int = 90,
                   max_entries: int = 100) -> list[dict]:
+    """仅作兼容保留：历史保留/清理以核心 HistoryStore.prune() 为准，
+    新代码不再调本函数（_append_history 已改走核心 HistoryStore）。"""
     cutoff = time.time() - keep_days * 86400
     kept = [h for h in history if h.get("ended_at", 0) >= cutoff]
     return kept[-max_entries:]
 
+
+# ---------------------------------------------------------------------------
+# 预设 / 历史统一存储（v4 M3）—— Tk 与 Qt 共用同一份核心文件
+#
+# 路径（与 Qt 的 qt_app/core_adapter._presets_path/_history_path 完全一致）：
+#   default_settings_dir() / "presets.json"   （核心 PresetStore 默认路径）
+#   default_settings_dir() / "history.json"   （核心 HistoryStore 默认路径）
+# 即 settings.json 旁边。settings_path 传入时取其所在目录（测试用）。
+# PRESETS_PATH / HISTORY_PATH 为测试覆盖点（与 Qt 侧同名变量对应）。
+# 每次调用都 new 一个 Store（现读现写），不长期持有，避免 Qt/CLI 在
+# Tk 运行期间写入后 Tk 读到旧快照。
+# 损坏隔离：只走核心 PresetStore/HistoryStore 自带的隔离逻辑（损坏文件
+# 改名 *.corrupt.<时间戳>.json 并恢复空数据），Tk 侧不另写静默恢复。
+# ---------------------------------------------------------------------------
+PRESETS_PATH: Path | None = None   # 测试可覆盖：指向临时 presets.json
+HISTORY_PATH: Path | None = None   # 测试可覆盖：指向临时 history.json
+
+
+def _presets_path(settings_path: Path | None = None) -> Path:
+    if PRESETS_PATH is not None:
+        return Path(PRESETS_PATH)
+    if settings_path:
+        return Path(settings_path).parent / "presets.json"
+    from ..config import default_settings_dir
+
+    return default_settings_dir() / "presets.json"
+
+
+def _history_path(settings_path: Path | None = None) -> Path:
+    if HISTORY_PATH is not None:
+        return Path(HISTORY_PATH)
+    if settings_path:
+        return Path(settings_path).parent / "history.json"
+    from ..config import default_settings_dir
+
+    return default_settings_dir() / "history.json"
+
+
+def preset_store(settings_path: Path | None = None):
+    """核心 PresetStore（与 Qt 同一份 presets.json）。"""
+    from ..core.presets import PresetStore
+
+    return PresetStore(_presets_path(settings_path))
+
+
+def history_store(settings_path: Path | None = None):
+    """核心 HistoryStore（与 Qt 同一份 history.json）。"""
+    from ..core.history import HistoryStore
+
+    return HistoryStore(_history_path(settings_path))
+
+
+def list_preset_names(settings_path: Path | None = None) -> list[str]:
+    return preset_store(settings_path).list_names()
+
+
+def load_preset(name: str, settings_path: Path | None = None) -> dict | None:
+    """读一个预设，返回核心 Preset.to_dict() 形状的 dict，不存在返回 None。"""
+    p = preset_store(settings_path).get(name)
+    return p.to_dict() if p is not None else None
+
+
+def save_preset(preset: dict, settings_path: Path | None = None) -> dict:
+    """存一个核心形状的预设 dict。返回写盘后读回的 dict。"""
+    from ..core.presets import Preset
+
+    store = preset_store(settings_path)
+    store.put(Preset.from_dict(dict(preset)))
+    got = store.get(preset.get("name", ""))
+    return got.to_dict() if got is not None else dict(preset)
+
+
+def save_preset_from_selection(name: str, devices, apks, options: dict,
+                               mode: str, settings_path: Path | None = None) -> dict:
+    """从当前选中设备/APK 建核心预设并保存（只存元数据，不存密码）。
+    mode 用 Qt 一致的小写串（"adb"/"ftp"；混合批次由两路选中决定）。"""
+    from ..core.presets import preset_from_selection
+
+    preset = preset_from_selection(name, list(devices), list(apks),
+                                   dict(options or {}), mode)
+    preset_store(settings_path).put(preset)
+    return preset.to_dict()
+
+
+def delete_preset(name: str, settings_path: Path | None = None) -> bool:
+    return bool(preset_store(settings_path).delete(name))
+
+
+def resolve_preset(preset: dict, devices, apks,
+                   settings_path: Path | None = None) -> dict:
+    """核心 PresetStore.resolve()：返回 {"devices", "apks",
+    "missing_devices", "missing_apks"}；matched 是 DeviceInfo/ApkInfo 对象，
+    missing 是 PresetDevice/PresetApk 对象。"""
+    from ..core.presets import Preset
+
+    return preset_store(settings_path).resolve(
+        Preset.from_dict(dict(preset)), list(devices), list(apks))
+
+
+def list_history(limit: int = 100,
+                 settings_path: Path | None = None) -> list[dict]:
+    """核心历史记录，按时间倒序（最新的在前）。"""
+    return history_store(settings_path).list_runs(limit=limit)
+
+
+def record_history_run(record: dict,
+                       settings_path: Path | None = None) -> dict:
+    """往核心 history.json 追加一条运行记录（90 天保留由核心 prune 执行）。"""
+    return history_store(settings_path).record_run(dict(record))
+
+
+def delete_history_entry(rec, settings_path: Path | None = None) -> bool:
+    """删一条核心历史记录。rec 是记录 dict（按 started_at+ended_at+mode
+    匹配）；传 str 时按旧版 id 匹配。走核心 HistoryStore 的正式删除接口。"""
+    store = history_store(settings_path)
+    if isinstance(rec, str):
+        return store.delete_by_id(rec)
+    return store.delete_entry(rec.get("started_at"), rec.get("ended_at"),
+                              rec.get("mode"))
+
+
+def build_run_record(summary, tasks, preset_name: str = "") -> dict:
+    """核心 build_run_record(summary: RunSummary, tasks)：一次运行转历史记录
+    （白名单字段，无密码）。"""
+    from ..core.history import build_run_record as _build
+
+    return _build(summary, tasks, preset_name=preset_name)
+
+
+# ---------------------------------------------------------------------------
+# 旧 tk_state.json 迁移（v4 M3，首次启动一次）
+#
+# 旧格式（v3 Tk 自有状态）：
+#   presets: {name: {"mode": "ADB"/"FTP", "device_ids": [id...],
+#                     "apk_keys": ["包名|版本码|路径"...],
+#                     "options": {"replace"/"grant"/"downgrade"/
+#                                 "test_only"/"launch_after"}}}
+#   history: [{ended_at, mode, devices:[展示名], apks:[展示名],
+#              success/pushed/failed/skipped, duration,
+#              device_ids:[...], apk_keys:["包名|版本码|路径"...]}]
+# 迁移规则（写死，不静默取舍）：
+#   - 预设：同名冲突时以核心文件为准（已在核心里的预设不动，旧的跳过并记日志）；
+#     其余原样转核心 Preset 形状写入。
+#   - 历史：按 (started_at, ended_at, mode) 去重，核心里已有的跳过；其余转
+#     核心记录形状写入（started_at = ended_at - duration；缺失的核对计数
+#     补 0；tasks 明细为空——旧格式没有逐任务状态，不伪造；
+#     device_ids/apk_keys/devices/apks 旧字段原样保留在记录里，供 Tk 重跑
+#     与展示回落使用，HistoryStore 只过滤密码类字段）。
+#   - 字段脏到无法解析的记录（ended_at 非数字等）跳过并记 warning，不阻断
+#     其余记录；迁移不因单条脏记录失败。
+#   - 迁移完成后 tk_state.json 改名 tk_state.json.bak（已存在则加时间戳后缀），
+#     不删除。改名后文件即消失，下次启动无旧数据可迁——迁移天然幂等；
+#     即使旧文件被恢复回来再迁一次，去重规则也会阻止重复导入。
+#   - tk_state.json 里没有 presets/history 分支（或都为空）时不做任何事，
+#     不改名——文件里剩下的 Tk 专属状态（如 dont_show_ftp_warning）继续用。
+# ---------------------------------------------------------------------------
+def _legacy_preset_to_core(name: str, data: dict):
+    """旧 Tk 预设 dict → 核心 Preset。"""
+    from ..core.presets import Preset, PresetApk, PresetDevice
+
+    devices = [PresetDevice(device_id=str(d))
+               for d in (data.get("device_ids") or []) if d]
+    apks = []
+    for key in (data.get("apk_keys") or []):
+        parts = str(key).split("|")
+        pkg = parts[0] if parts else ""
+        code = None
+        if len(parts) >= 2 and parts[1] != "":
+            try:
+                code = int(parts[1])
+            except ValueError:
+                code = None
+        apks.append(PresetApk(package_name=pkg, version_code=code,
+                              path=parts[2] if len(parts) >= 3 else ""))
+    return Preset(name=name, devices=devices, apks=apks,
+                  options=dict(data.get("options") or {}),
+                  mode=str(data.get("mode") or "mixed"))
+
+
+def _legacy_history_to_core(rec: dict) -> dict | None:
+    """旧 Tk 历史记录 dict → 核心记录形状。无法解析时返回 None（跳过该条）。"""
+    try:
+        ended = float(rec.get("ended_at", 0) or 0)
+    except (TypeError, ValueError):
+        return None
+    try:
+        duration = float(rec.get("duration", 0) or 0)
+    except (TypeError, ValueError):
+        duration = 0.0
+
+    def _count(key: str) -> int:
+        try:
+            return int(rec.get(key, 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    success, pushed = _count("success"), _count("pushed")
+    failed, skipped = _count("failed"), _count("skipped")
+    return {
+        "started_at": ended - duration,
+        "ended_at": ended,
+        "duration": round(duration, 2),
+        "mode": str(rec.get("mode") or ""),
+        "preset": "",
+        "total": success + pushed + failed + skipped,
+        "success": success, "pushed": pushed,
+        "failed": failed, "skipped": skipped,
+        "verified": 0, "mismatch": 0, "unverified": 0,
+        "cancelled": False, "by_mode": {}, "tasks": [],
+        # 旧字段原样保留：Tk 重跑（device_ids/apk_keys）与展示
+        # （devices/apks 展示名）回落时用；核心只过滤密码类字段。
+        "device_ids": list(rec.get("device_ids") or []),
+        "apk_keys": list(rec.get("apk_keys") or []),
+        "devices": list(rec.get("devices") or []),
+        "apks": list(rec.get("apks") or []),
+    }
+
+
+def migrate_legacy_tk_state(settings_path: Path | None = None,
+                            presets_path: Path | None = None,
+                            history_path: Path | None = None) -> dict:
+    """把 tk_state.json 里的旧预设/历史迁进核心文件（见上节规则）。
+    返回 {"migrated_presets", "skipped_presets", "migrated_history",
+    "skipped_history", "renamed_to"}。无旧数据/文件不存在时全为 0 且
+    不改名。调用方（TkApp 启动时）应包 try/except：迁移失败只记日志，
+    不拦启动。"""
+    summary = {"migrated_presets": 0, "skipped_presets": [],
+               "migrated_history": 0, "skipped_history": 0,
+               "renamed_to": None}
+    state_path = tk_state_path(settings_path)
+    if not state_path.exists():
+        return summary
+    try:
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001 - 旧文件损坏时不迁、不改名、不删
+        log.warning("tk_state.json 无法解析，跳过迁移（文件保留）：%s", exc)
+        return summary
+    if not isinstance(raw, dict):
+        return summary
+    legacy_presets = raw.get("presets") if isinstance(raw.get("presets"),
+                                                      dict) else {}
+    legacy_history = raw.get("history") if isinstance(raw.get("history"),
+                                                      list) else []
+    if not legacy_presets and not legacy_history:
+        return summary
+
+    from ..core.history import HistoryStore
+    from ..core.presets import PresetStore
+
+    pstore = PresetStore(Path(presets_path) if presets_path
+                         else _presets_path(settings_path))
+    hstore = HistoryStore(Path(history_path) if history_path
+                          else _history_path(settings_path))
+    for name, data in legacy_presets.items():
+        if not isinstance(data, dict):
+            log.warning("旧预设 %s 形状不对，已跳过", name)
+            summary["skipped_presets"].append(name)
+            continue
+        if pstore.get(name) is not None:
+            # 同名冲突：核心文件为准，旧的跳过。
+            log.info("迁移跳过预设 %s：核心文件里已有同名预设，以核心为准",
+                     name)
+            summary["skipped_presets"].append(name)
+            continue
+        try:
+            pstore.put(_legacy_preset_to_core(name, data))
+            summary["migrated_presets"] += 1
+        except Exception as exc:  # noqa: BLE001 - 单条失败不阻断其余
+            log.warning("迁移预设 %s 失败，已跳过：%s", name, exc)
+            summary["skipped_presets"].append(name)
+    existing_keys = {(round(float(r.get("started_at", 0) or 0), 2),
+                      round(float(r.get("ended_at", 0) or 0), 2),
+                      r.get("mode"))
+                     for r in hstore.list_runs() if isinstance(r, dict)}
+    for rec in legacy_history:
+        if not isinstance(rec, dict):
+            summary["skipped_history"] += 1
+            continue
+        core_rec = _legacy_history_to_core(rec)
+        if core_rec is None:
+            log.warning("旧历史记录无法解析，已跳过：%s", rec)
+            summary["skipped_history"] += 1
+            continue
+        key = (round(core_rec["started_at"], 2),
+               round(core_rec["ended_at"], 2), core_rec["mode"])
+        if key in existing_keys:
+            summary["skipped_history"] += 1
+            continue
+        try:
+            hstore.record_run(core_rec)
+        except Exception as exc:  # noqa: BLE001 - 单条失败不阻断其余
+            log.warning("迁移历史记录失败，已跳过：%s", exc)
+            summary["skipped_history"] += 1
+            continue
+        existing_keys.add(key)
+        summary["migrated_history"] += 1
+    bak = state_path.with_name(state_path.name + ".bak")
+    if bak.exists():
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        bak = state_path.with_name(f"{state_path.name}.{stamp}.bak")
+    try:
+        state_path.replace(bak)
+    except OSError as exc:
+        log.warning("迁移完成但旧文件改名失败（%s），下次启动会按去重规则重迁", exc)
+        return summary
+    summary["renamed_to"] = str(bak)
+    log.info("Tk 旧状态迁移完成：预设迁入 %d 个、跳过 %d 个，历史迁入 %d 条、"
+             "跳过 %d 条，旧文件已改名 %s",
+             summary["migrated_presets"], len(summary["skipped_presets"]),
+             summary["migrated_history"], summary["skipped_history"], bak)
+    return summary
 
 
 # ---------------------------------------------------------------------------
@@ -490,6 +842,143 @@ def precheck_problems(devices, apks, options) -> list[str]:
     except Exception as exc:  # noqa: BLE001
         log.warning("precheck 调用失败：%s", exc)
         return []
+
+
+# ---------------------------------------------------------------------------
+# S1 存储空间预检（P1-5）—— 只调核心 storage_precheck
+# 每台设备查剩余空间最多等 timeout_per_device 秒（默认 5 秒）；
+# 查不到（None / 异常）时核心直接放行，不拦截。
+# ---------------------------------------------------------------------------
+def storage_precheck_by_device(devices, apks, adb_path: str | None = None,
+                               timeout_per_device: float = 5.0,
+                               free_space_fn=None) -> dict[str, str]:
+    """返回 {device_id: 问题文案}；没有空间问题的设备不在 dict 里。
+    devices/apks 应为已选中的列表（核心只对 is_selected 的计）。
+    free_space_fn 仅供测试注入（fn(dev) -> 剩余字节或 None）；不传时
+    用 AdbClient.free_space_bytes（每台最多等 timeout_per_device 秒）。"""
+    storage_precheck = _optional("adbinstall.core.install_engine",
+                                 "storage_precheck")
+    if storage_precheck is None:
+        return {}
+    if free_space_fn is None:
+        from ..adb.client import AdbClient
+
+        client = AdbClient(adb_path, app_root=APP_ROOT)
+
+        def _free(dev):
+            return client.free_space_bytes(dev.id, timeout=timeout_per_device)
+        free_space_fn = _free
+
+    try:
+        problems = list(storage_precheck(devices, apks,
+                                         free_space_fn=free_space_fn))
+    except Exception as exc:  # noqa: BLE001 - 预检本身失败时放行，不拦安装
+        log.warning("storage_precheck 调用失败，放行：%s", exc)
+        return {}
+    return _map_problems_to_devices(problems, devices)
+
+
+def _map_problems_to_devices(problems: list[str], devices) -> dict[str, str]:
+    """把预检问题文案按设备展示名定位到 device_id（文案里没带设备名
+    的问题无法定位，不进 dict，仍保留在 problems 列表里）。"""
+    by_device: dict[str, str] = {}
+    for p in problems:
+        for dev in devices:
+            if dev.display_name and dev.display_name in p:
+                by_device.setdefault(dev.id, p)
+                break
+    return by_device
+
+
+def storage_precheck_problems(devices, apks, adb_path: str | None = None,
+                              timeout_per_device: float = 5.0,
+                              free_space_fn=None) -> list[str]:
+    """S1 预检的问题文案列表（空表示全部放行）。查不到剩余空间的设备
+    不进列表。free_space_fn 仅供测试注入，见 storage_precheck_by_device。"""
+    storage_precheck = _optional("adbinstall.core.install_engine",
+                                 "storage_precheck")
+    if storage_precheck is None:
+        return []
+    if free_space_fn is None:
+        from ..adb.client import AdbClient
+
+        client = AdbClient(adb_path, app_root=APP_ROOT)
+        free_space_fn = lambda dev: client.free_space_bytes(  # noqa: E731
+            dev.id, timeout=timeout_per_device)
+    try:
+        return list(storage_precheck(devices, apks,
+                                     free_space_fn=free_space_fn))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("storage_precheck 调用失败，放行：%s", exc)
+        return []
+
+
+def storage_precheck_thread(adb_path: str | None, devices, apks,
+                            event_q: "queue.Queue[dict]",
+                            timeout_per_device: float = 5.0,
+                            free_space_fn=None) -> None:
+    """在工作线程里跑 S1 预检；完成后发
+    {"kind": "storage_precheck_done", "problems": [...],
+     "by_device": {device_id: 问题文案}}。预检失败时 problems 为空（放行）。"""
+    try:
+        problems = storage_precheck_problems(devices, apks, adb_path,
+                                             timeout_per_device, free_space_fn)
+        by_device = _map_problems_to_devices(problems, devices)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("存储预检线程失败，放行：%s", exc)
+        problems, by_device = [], {}
+    event_q.put({"kind": "storage_precheck_done", "problems": problems,
+                 "by_device": by_device})
+
+
+# ---------------------------------------------------------------------------
+# S4 单任务取消（P1-4）+ S2 远程目录浏览 —— 只调核心，不自己实现
+# ---------------------------------------------------------------------------
+def skip_task(runner, task_id: str) -> bool:
+    """对 EngineRunner 当前引擎调 cancel_task(task_id)。
+    排队的任务在边界处标 SKIPPED，在跑的杀进程/中断传输后标 SKIPPED。
+    引擎不存在或找不到该任务时返回 False。"""
+    engine = getattr(runner, "engine", None)
+    if engine is None:
+        return False
+    try:
+        return bool(engine.cancel_task(task_id))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("单任务取消失败 %s：%s", task_id, exc)
+        return False
+
+
+def list_remote_dir(endpoint, remote_dir: str = "",
+                    connection_factory=None) -> list[dict]:
+    """S2：调核心 FtpConnection.list_remote_dir 列远程目录。
+    返回 [{name, size（字节，目录/未知为 None）, is_dir}]。
+    MLSD/NLST 解析失败时核心抛 FtpError，由调用方回落手填。"""
+    from ..ftp.client import FtpConnection
+
+    factory = connection_factory or FtpConnection
+    conn = factory(endpoint)
+    try:
+        return list(conn.list_remote_dir(remote_dir))
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def list_remote_dir_thread(endpoint, remote_dir: str,
+                           event_q: "queue.Queue[dict]",
+                           connection_factory=None) -> None:
+    """在工作线程里列远程目录；成功发 {"kind": "ftp_browse",
+    "remote_dir": ..., "entries": [...]}，失败发
+    {"kind": "ftp_browse_error", "detail": ...}（界面回落手填）。"""
+    try:
+        entries = list_remote_dir(endpoint, remote_dir, connection_factory)
+        event_q.put({"kind": "ftp_browse", "remote_dir": remote_dir,
+                     "entries": entries})
+    except Exception as exc:  # noqa: BLE001
+        event_q.put({"kind": "ftp_browse_error", "remote_dir": remote_dir,
+                     "detail": str(exc)})
 
 
 class EngineRunner:
@@ -714,7 +1203,11 @@ class EngineRunner:
                                        connection_factory=_ftp_factory,
                                        on_task=self._on_task,
                                        on_log=self._on_log,
-                                       on_engine=self._on_engine)
+                                       on_engine=self._on_engine,
+                                       # P2-12：设置里的限速（MB/s，0=不限）
+                                       speed_limit_mbps=getattr(
+                                           settings, "ftp_speed_limit_mbps",
+                                           0.0) or 0.0)
             self.engine = engine
             engine.run(tasks)
         except ImportError as exc:
@@ -760,17 +1253,35 @@ def export_results_csv(tasks, path: Path) -> Path:
     return Path(export_csv(tasks, path))
 
 
+def export_results_html(tasks, path: Path) -> Path:
+    """导出 HTML 汇总报告（v4 M6），只走核心 core.export.export_html。"""
+    from ..core.export import export_html
+    from ..models import InstallTask
+
+    tasks = [t for t in (tasks or []) if isinstance(t, InstallTask)]
+    if not tasks:
+        raise ValueError("没有可导出的安装任务（引擎未产出任务对象）。")
+    return Path(export_html(tasks, path))
+
+
 __all__ = [
     "APP_ROOT", "EngineRunner", "Settings", "SettingsStore",
-    "build_options", "connect_wifi_thread", "core_missing_summary",
+    "build_options", "build_run_record", "connect_wifi_thread",
+    "core_missing_summary", "delete_history_entry", "delete_preset",
     "discover_mdns_thread", "disconnect_wifi_thread", "export_results_csv",
-    "format_duration", "format_size", "installed_versions_thread",
-    "load_ftp_endpoints", "load_tk_state", "local_subnet", "locate_adb",
-    "make_device_manager", "pair_wifi_thread", "parse_apk_file",
-    "parse_ip_port", "parse_subnet", "precheck_problems", "probe_core",
-    "prune_history", "refresh_devices_thread", "save_ftp_endpoints",
-    "save_tk_state", "scan_subnet_thread", "tk_state_path",
-    "translate_install_failure", "uninstall_thread",
+    "export_results_html",
+    "format_duration", "format_size", "history_store",
+    "installed_versions_thread", "list_history", "list_preset_names",
+    "load_ftp_endpoints", "load_preset", "load_tk_state", "local_subnet",
+    "locate_adb", "make_device_manager", "migrate_legacy_tk_state",
+    "pair_wifi_thread", "parse_apk_file", "parse_ip_port", "parse_subnet",
+    "precheck_problems", "preset_store", "probe_core", "prune_history",
+    "record_history_run", "refresh_devices_thread", "resolve_preset",
+    "save_ftp_endpoints", "save_preset", "save_preset_from_selection",
+    "save_tk_state", "scan_cache", "scan_cache_path", "scan_subnet_thread",
+    "skip_task", "storage_precheck_by_device", "storage_precheck_problems",
+    "storage_precheck_thread", "list_remote_dir", "list_remote_dir_thread",
+    "tk_state_path", "translate_install_failure", "uninstall_thread",
     "verify_installed_thread",
 ]
 

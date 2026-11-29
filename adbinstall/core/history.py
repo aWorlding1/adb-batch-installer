@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import time
+from datetime import datetime
 from pathlib import Path
 
 from ..config import default_settings_dir
@@ -18,6 +19,11 @@ from ..models import InstallStatus, InstallTask, RunSummary, VerificationStatus
 log = get_logger(__name__)
 
 DEFAULT_RETENTION_DAYS = 90
+
+
+def _corrupt_stamp() -> str:
+    """隔离文件名时间戳：毫秒 + 随机后缀，同一毫秒两次损坏也不覆盖。"""
+    return datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3] + "_" + "%04x" % (time.time_ns() % 0xFFFF)
 
 _STATUS_TEXT = {
     InstallStatus.SUCCESS: "成功",
@@ -91,7 +97,7 @@ class HistoryStore:
             if not isinstance(raw, list):
                 raise ValueError("history.json 顶层不是数组")
         except Exception as exc:  # noqa: BLE001
-            stamp = time.strftime("%Y%m%d_%H%M%S")
+            stamp = _corrupt_stamp()
             corrupt = self.path.with_name(f"history.corrupt.{stamp}.json")
             try:
                 self.path.replace(corrupt)
@@ -121,12 +127,25 @@ class HistoryStore:
         return scrubbed
 
     def prune(self, retention_days: int | None = None) -> int:
-        """删掉超过保留天数的记录，返回删掉的条数。"""
+        """删掉超过保留天数的记录，返回删掉的条数。
+
+        P2-5：时间戳脏记录（ended_at/started_at 不是数字）跳过该条继续，
+        绝不让 float() 抛错丢掉整条历史写入；脏记录按“无法证明在保留期内”
+        处理，直接清理并记一条 warning。
+        """
         days = retention_days if retention_days is not None else self.retention_days
         cutoff = time.time() - days * 86400
         before = len(self._runs)
-        self._runs = [r for r in self._runs
-                      if float(r.get("ended_at", r.get("started_at", 0)) or 0) >= cutoff]
+        kept: list[dict] = []
+        for r in self._runs:
+            try:
+                ts = float(r.get("ended_at", r.get("started_at", 0)) or 0)
+            except (TypeError, ValueError):
+                log.warning("历史记录时间戳损坏，已跳过该条：%r", r)
+                continue
+            if ts >= cutoff:
+                kept.append(r)
+        self._runs = kept
         return before - len(self._runs)
 
     def list_runs(self, limit: int | None = None) -> list[dict]:

@@ -254,11 +254,14 @@ class FtpConnection:
                         raw_output=str(exc)) from exc
             raise FtpError(f"改名失败：{exc}", raw_output=str(exc)) from exc
         if backup_path is not None:
-            # 新文件已就位，备份尽力删掉；删失败只记日志，不算失败
+            # 新文件已就位，备份尽力删掉；删失败只记日志，不算失败。
+            # P2-15：删失败记 warning（不是 debug）并写清残留备份路径，
+            # 否则设备上的 .bak 残留越积越多，用户在日志里也找不到它。
             try:
                 self.ftp.delete(backup_path)  # type: ignore[union-attr]
             except Exception as exc:  # noqa: BLE001
-                log.debug("删除改名备份 %s 失败：%s", backup_path, exc)
+                log.warning("删除改名备份 %s 失败，设备上留有残留文件：%s",
+                            backup_path, exc)
 
     def _delete_remote(self, name: str) -> None:
         try:

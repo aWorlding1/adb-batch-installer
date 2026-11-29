@@ -134,6 +134,20 @@ class AdbClient:
         ok = res.exit_code == 0 and "Success" in res.combined
         return ok, res.combined
 
+    def battery_level(self, device_id: str,
+                      cancel: threading.Event | None = None,
+                      timeout: float = 5.0) -> int | None:
+        """S8：dumpsys battery 的电量百分比（0~100），查不到返回 None。"""
+        try:
+            res = run_adb(self.ensure_adb(),
+                          ["-s", device_id, "shell", "dumpsys", "battery"],
+                          timeout=timeout, cancel=cancel)
+        except Exception:  # noqa: BLE001 - 查不到电量不拦安装
+            return None
+        if res.exit_code != 0:
+            return None
+        return parser.parse_battery_level(res.stdout)
+
     def free_space_bytes(self, device_id: str,
                          cancel: threading.Event | None = None,
                          timeout: float = 10.0) -> int | None:

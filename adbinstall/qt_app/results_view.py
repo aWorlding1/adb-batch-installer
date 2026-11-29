@@ -16,11 +16,11 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton,
-    QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
+    QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu,
+    QPushButton, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
 )
 
-from .error_translation import failure_code, translate
+from .error_translation import failure_action, failure_code, translate
 
 STATUS_TEXT = {
     "PENDING": ("等待中", "#8A8A8A"),
@@ -29,6 +29,8 @@ STATUS_TEXT = {
     "FAILED": ("✗ 失败", "#D1242F"),
     "SKIPPED": ("已跳过", "#8A8A8A"),
     "PUSHED": ("✓ 已送达，待手动安装", "#B45309"),
+    # P1-6：FTP 服务端不支持 SIZE -> UNVERIFIED（“未校验”，绝不写“已送达”）
+    "UNVERIFIED": ("⚠ 未校验", "#B45309"),
 }
 # M1：装后验证标记（只追加，不改 SUCCESS）
 VERIFY_TEXT = {
@@ -58,6 +60,10 @@ class ResultsPanel(QFrame):
     switch_to_ftp_requested = Signal(str)    # task_id
     uninstall_reinstall_requested = Signal(str)  # M6：task_id
     export_requested = Signal()
+    # P1-4：结果行右键菜单“跳过这一项” -> 主窗口调引擎 cancel_task
+    skip_one_requested = Signal(str)         # task_id
+    # P2-13：失败行详情里的一键动作（errors.py 的 action）
+    action_requested = Signal(str, str)      # (task_id, action)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -65,6 +71,9 @@ class ResultsPanel(QFrame):
         self.tasks: dict[str, dict] = {}  # task_id -> row dict
         self._order: list[str] = []
         self._filter = "全部"
+        self._search = ""  # S7：结果表搜索关键词（设备/APK/包名/状态）
+        self._log_search = ""  # S7：日志抽屉搜索关键词
+        self._log_lines: list[str] = []  # 日志全量行（搜索时重建显示）
         self._view = "tasks"  # M8：tasks | summary
         self._row_index: dict[str, int] = {}
 
@@ -91,9 +100,16 @@ class ResultsPanel(QFrame):
         self.view_summary_btn.clicked.connect(lambda: self.set_view("summary"))
         head.addWidget(self.view_summary_btn)
         self.filter_combo = QComboBox()
-        self.filter_combo.addItems(["全部", "成功", "失败", "跳过", "已送达"])
+        # P1-6：筛选加“未校验”一项（UNVERIFIED 单独可见，不藏进“失败”）
+        self.filter_combo.addItems(["全部", "成功", "失败", "未校验", "跳过", "已送达"])
         self.filter_combo.currentTextChanged.connect(self._on_filter)
         head.addWidget(self.filter_combo)
+        # S7：结果表搜索框（按设备/APK/包名/状态关键词过滤）
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("搜索结果…（设备 / APK / 包名 / 状态）")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.textChanged.connect(self._on_search)
+        head.addWidget(self.search_edit, 1)
         self.retry_failed_btn = QPushButton("仅重试失败项")
         self.retry_failed_btn.setEnabled(False)
         self.retry_failed_btn.clicked.connect(self.retry_failed_requested.emit)
@@ -108,6 +124,13 @@ class ResultsPanel(QFrame):
         head.addWidget(self.log_toggle)
         root.addLayout(head)
 
+        # S7：日志抽屉搜索框（按设备/APK/关键词过滤日志行）
+        self.log_search_edit = QLineEdit()
+        self.log_search_edit.setPlaceholderText("搜索日志…（设备 / APK / 关键词）")
+        self.log_search_edit.setClearButtonEnabled(True)
+        self.log_search_edit.textChanged.connect(self._on_log_search)
+        self.log_search_edit.hide()
+        root.addWidget(self.log_search_edit)
         self.log_view = QTextEdit()
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumHeight(110)
@@ -132,6 +155,10 @@ class ResultsPanel(QFrame):
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.cellClicked.connect(self._on_row_clicked)
+        # P1-4：结果行右键菜单（方案：右键菜单，不是行按钮——行里已有 7 列，
+        # 再加按钮列太挤；右键只对 PENDING/RUNNING 行启用“跳过这一项”）
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._on_row_context_menu)
         root.addWidget(self.table, 1)
 
         # M8：按设备汇总表（每台设备一行：装了几个/成功几个/失败几个/缺了哪个包）
@@ -204,6 +231,12 @@ class ResultsPanel(QFrame):
         self.uninstall_btn.clicked.connect(
             lambda: self.uninstall_reinstall_requested.emit(self._detail_task_id or ""))
         btn_row.addWidget(self.uninstall_btn)
+        # P2-13：失败行一键动作按钮（文案与动作来自 errors.py 的
+        # action/action_label，有哪类给哪类；无推荐动作时隐藏）
+        self.action_btn = QPushButton("")
+        self.action_btn.clicked.connect(self._on_action_clicked)
+        btn_row.addWidget(self.action_btn)
+        self._detail_action = ""
         btn_row.addStretch()
         d.addLayout(btn_row)
         self.detail.hide()
@@ -234,7 +267,8 @@ class ResultsPanel(QFrame):
             self._fill_row_cells(self._row_index[task_id], self.tasks[task_id])
         self._update_retry_button()
         # 终态变化时刷新汇总视图（只在有终态任务更新时算，不逐进度事件算）
-        if fields.get("status") in ("SUCCESS", "FAILED", "SKIPPED", "PUSHED"):
+        if fields.get("status") in ("SUCCESS", "FAILED", "SKIPPED", "PUSHED",
+                                    "UNVERIFIED"):
             self._rebuild_summary_view()
 
     def set_verify(self, task_id: str, verify: str,
@@ -285,6 +319,11 @@ class ResultsPanel(QFrame):
             elif s == "FAILED":
                 row["failed"] += 1
                 row["missing"].append(t.get("apk", ""))
+            elif s == "UNVERIFIED":
+                # P1-6：未校验计入失败并进缺包（设备行不再“总数 5、成功 4
+                # 却看不出第 5 个去哪了”）
+                row["failed"] += 1
+                row["missing"].append(t.get("apk", ""))
             elif s == "PUSHED":
                 row["pushed"] += 1
             elif s == "SKIPPED":
@@ -296,26 +335,63 @@ class ResultsPanel(QFrame):
         return rows
 
     # -- 内部 ----------------------------------------------------------------
+    def _matches_search(self, t: dict) -> bool:
+        """S7：搜索关键词匹配设备/APK/包名/状态/原因（大小写不敏感）。"""
+        q = self._search
+        if not q:
+            return True
+        status_text = STATUS_TEXT.get(t.get("status", ""), ("", ""))[0]
+        hay = " ".join([
+            str(t.get("device", "")), str(t.get("device_id", "")),
+            str(t.get("apk", "")), str(t.get("package", "")),
+            str(t.get("mode", "")), status_text,
+            str(t.get("message", "")), str(t.get("raw", "")),
+        ]).lower()
+        return q in hay
+
     def _visible(self, t: dict) -> bool:
         f = self._filter
         s = t.get("status")
-        return {"全部": True,
-                # P1-14：筛选“成功”不藏起 PUSHED 行
-                "成功": s in ("SUCCESS", "PUSHED"),
-                "失败": s == "FAILED",
-                "跳过": s == "SKIPPED",
-                "已送达": s == "PUSHED"}.get(f, True)
+        ok = {"全部": True,
+              # P1-14：筛选“成功”不藏起 PUSHED 行
+              "成功": s in ("SUCCESS", "PUSHED"),
+              "失败": s == "FAILED",
+              # P1-6：新增“未校验”筛选（UNVERIFIED 不再只在“全部”里可见）
+              "未校验": s == "UNVERIFIED",
+              "跳过": s == "SKIPPED",
+              "已送达": s == "PUSHED"}.get(f, True)
+        return ok and self._matches_search(t)
 
     def _on_filter(self, text: str) -> None:
         self._filter = text
         self._rebuild_table()
 
+    def _on_search(self, text: str) -> None:
+        self._search = text.strip().lower()
+        self._rebuild_table()
+
     def _on_log_toggle(self, checked: bool) -> None:
         self.log_view.setVisible(checked)
+        self.log_search_edit.setVisible(checked)
         self.log_toggle.setText("日志 ▾" if checked else "日志 ▸")
 
+    def _on_log_search(self, text: str) -> None:
+        self._log_search = text.strip().lower()
+        self._apply_log_filter()
+
+    def _apply_log_filter(self) -> None:
+        """S7：日志搜索——只显示含关键词的行（全量行存在 _log_lines 里）。"""
+        q = self._log_search
+        lines = self._log_lines if not q else [
+            ln for ln in self._log_lines if q in ln.lower()]
+        self.log_view.setPlainText("\n".join(lines))
+
     def add_log_line(self, text: str) -> None:
-        self.log_view.append(text)
+        self._log_lines.append(text)
+        if not self._log_search:
+            self.log_view.append(text)
+        elif self._log_search in text.lower():
+            self._apply_log_filter()
 
     def _update_retry_button(self) -> None:
         n = len(self.failed_task_ids())
@@ -410,6 +486,30 @@ class ResultsPanel(QFrame):
             QApplication.clipboard().setText(path)
             self.detail_remote.setText(f"设备上位置：{path}（已复制）")
 
+    def _on_row_context_menu(self, pos) -> None:
+        """P1-4：结果行右键菜单“跳过这一项”。只对 PENDING/RUNNING 行启用；
+        已终态的行没有可跳过的东西，菜单项置灰。"""
+        item = self.table.itemAt(pos)
+        if item is None:
+            return
+        tid_item = self.table.item(item.row(), 0)
+        if tid_item is None:
+            return
+        tid = tid_item.data(Qt.UserRole)
+        t = self.tasks.get(tid)
+        if t is None:
+            return
+        menu = QMenu(self.table)
+        act = menu.addAction("跳过这一项")
+        act.setEnabled(t.get("status") in ("PENDING", "RUNNING"))
+        chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
+        if chosen is act:
+            self.skip_one_requested.emit(tid)
+
+    def _on_action_clicked(self) -> None:
+        if self._detail_task_id and self._detail_action:
+            self.action_requested.emit(self._detail_task_id, self._detail_action)
+
     def _on_row_clicked(self, row: int, col: int) -> None:
         # F-S3：点“设备上位置”列直接复制路径
         if col == COL_REMOTE:
@@ -454,6 +554,16 @@ class ResultsPanel(QFrame):
             self.switch_ftp_btn.setVisible(t.get("mode") == "ADB")
             # M6：失败行给“卸载旧版再装”（签名冲突/降级被拒最常用，其余失败也可用）
             self.uninstall_btn.setVisible(t.get("mode") == "ADB")
+            # P2-13：一键动作按钮（errors.py 的 action/action_label，
+            # 有哪类给哪类；无推荐动作时隐藏）
+            action, label = failure_action(
+                t.get("raw") or t.get("message", ""), t.get("mode", "ADB"))
+            self._detail_action = action
+            if action and action != "none" and label:
+                self.action_btn.setText(label)
+                self.action_btn.setVisible(True)
+            else:
+                self.action_btn.setVisible(False)
         elif status == "PUSHED":
             self.detail_reason.setText("✓ 已送达，待手动安装")
             self.detail_next.setText("下一步：请在设备上打开 MT 管理器，找到 APK 手动点安装。")
@@ -465,6 +575,7 @@ class ResultsPanel(QFrame):
             self.retry_one_btn.setVisible(False)
             self.switch_ftp_btn.setVisible(False)
             self.uninstall_btn.setVisible(False)
+            self.action_btn.setVisible(False)
         elif status == "SUCCESS":
             self.detail_reason.setText("✓ 已安装")
             self.detail_next.setText("")
@@ -485,6 +596,7 @@ class ResultsPanel(QFrame):
             self.retry_one_btn.setVisible(False)
             self.switch_ftp_btn.setVisible(False)
             self.uninstall_btn.setVisible(False)
+            self.action_btn.setVisible(False)
         else:
             self.detail.hide()
             return

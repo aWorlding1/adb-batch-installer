@@ -191,7 +191,9 @@ class DeviceRefreshWorker(_BaseWorker):
 
 
 class FtpScanWorker(_BaseWorker):
-    """局域网 FTP 扫描（架构 §9）：核心 scan_subnet，结果批量回传，进度实时。"""
+    """局域网 FTP 扫描（架构 §9）：P1-1 改调核心 scan_with_cache——
+    先快速确认缓存里的 IP（经 on_result 先回传），再全扫补新设备；
+    缓存落盘到设置目录（core_adapter._scan_cache_path）。"""
 
     found = Signal(dict)              # 单个 FtpScanResult（转 dict）
     progress = Signal(int, int, int, float)  # (scanned, total, found_count, elapsed_s)
@@ -226,7 +228,7 @@ class FtpScanWorker(_BaseWorker):
                 self.last_elapsed = time.time() - self.started_at
                 self.progress.emit(s, t, f, self.last_elapsed)
 
-            results = core.scan_subnet(
+            results = core.scan_with_cache(
                 self.subnet, ports=ports,
                 workers=int(core.settings.get("scan_workers", 64)),
                 tcp_timeout=float(core.settings.get("scan_tcp_timeout", 0.5)),
@@ -238,6 +240,29 @@ class FtpScanWorker(_BaseWorker):
             self.scan_finished.emit([self._to_dict(r) for r in results])
         except Exception as exc:
             self.error.emit(str(exc))
+        finally:
+            self.finished.emit()
+
+
+class FtpListWorker(_BaseWorker):
+    """S2：后台列出设备 FTP 远程目录（核心 FtpConnection.list_remote_dir）。
+
+    失败时发 failed（调用方回落手填，不卡住）。"""
+
+    done = Signal(list, str)  # (entries [{name, size, is_dir}], remote_dir)
+    failed = Signal(str)
+
+    def __init__(self, endpoint: dict, remote_dir: str = "") -> None:
+        super().__init__()
+        self.endpoint = endpoint
+        self.remote_dir = remote_dir
+
+    def run(self) -> None:
+        try:
+            entries = core.list_remote_dir(self.endpoint, self.remote_dir)
+            self.done.emit(entries, self.remote_dir)
+        except Exception as exc:
+            self.failed.emit(str(exc))
         finally:
             self.finished.emit()
 
@@ -576,3 +601,28 @@ class InstallRunner(_BaseWorker):
                 engine.cancel()
             except Exception:
                 pass
+
+    def cancel_task(self, task_id: str) -> bool:
+        """P1-4：只跳过一个任务。先问已建好的引擎（在跑的杀进程后标 SKIPPED、
+        排队的在边界标 SKIPPED）；引擎还没建好时，直接在共享的任务对象上
+        置 cancel_requested，引擎起跑后 _run_one 开头即检查该标志。"""
+        for eng in list(self._engines):
+            if eng is not None and hasattr(eng, "cancel_task"):
+                try:
+                    if eng.cancel_task(task_id):
+                        return True
+                except Exception:
+                    pass
+        engine = self.engine
+        if engine is not None and engine not in self._engines \
+                and hasattr(engine, "cancel_task"):
+            try:
+                if engine.cancel_task(task_id):
+                    return True
+            except Exception:
+                pass
+        for t in self.tasks:
+            if getattr(t, "id", "") == task_id:
+                t.cancel_requested = True
+                return True
+        return False

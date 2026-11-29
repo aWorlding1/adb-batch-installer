@@ -64,6 +64,8 @@ class DeviceManager:
         dev = existing or DeviceInfo(id=device_id)
         dev.status = status
         dev.is_online = status == DeviceStatus.ONLINE
+        if dev.is_online:
+            dev.last_seen_at = now  # S8：上次在线时间（在线时每次刷新都更新）
         dev.connection_type = (ConnectionType.WIFI if ":" in device_id
                                else ConnectionType.USB)
         if status == DeviceStatus.ONLINE:
@@ -228,41 +230,6 @@ class DeviceManager:
             out.setdefault(dev.id, {pkg: (None, None) for pkg in packages})
         return out
 
-    def installed_version_report(
-            self, devices: list[DeviceInfo], apks,
-            versions: dict[str, dict[str, tuple[str | None, int | None]]] | None = None,
-            cancel: threading.Event | None = None) -> list[dict]:
-        """M4：把已装版本对比成 UI 可直接用的行。
-
-        每行：device_id / package / installed(已装 vn,vc 或 None=未知)
-        / target(要装 vn,vc) / relation: newer(设备更新)/same(相同)/older(可升级)
-        /unknown(未知)/not_installed(未装)。
-        """
-        if versions is None:
-            versions = self.get_installed_versions(devices, apks, cancel=cancel)
-        rows: list[dict] = []
-        for dev in devices:
-            for apk in apks:
-                pkg = getattr(apk, "package_name", None)
-                if not pkg:
-                    continue
-                installed = versions.get(dev.id, {}).get(pkg, (None, None))
-                ivn, ivc = installed
-                tvn, tvc = apk.version_name, apk.version_code
-                if ivn is None and ivc is None:
-                    relation = "unknown"  # 查不到：可能是未装，也可能是查询失败
-                elif ivc is not None and tvc is not None:
-                    relation = ("same" if ivc == tvc else
-                                "newer" if ivc > tvc else "older")
-                elif ivn is not None and tvn is not None:
-                    relation = "same" if ivn == tvn else "unknown"
-                else:
-                    relation = "unknown"
-                rows.append({"device_id": dev.id, "device_name": dev.display_name,
-                             "package": pkg, "installed": installed,
-                             "target": (tvn, tvc), "relation": relation})
-        return rows
-
     def get_free_space(self, device: DeviceInfo,
                        cancel: threading.Event | None = None) -> int | None:
         """S1：df /data 剩余空间（字节），查不到返回 None（不拦截）。"""
@@ -273,6 +240,76 @@ class DeviceManager:
             return None
         device.free_space_bytes = free
         return free
+
+    # -- S8：设备信息扩展（电量 + 剩余空间 + Android 版本 + 上次在线时间） --
+    def get_device_extras(self, device: DeviceInfo,
+                          cancel: threading.Event | None = None,
+                          timeout_per_device: float = 5.0
+                          ) -> dict:
+        """S8：一次调用并行取电量、剩余空间与 Android 版本。
+
+        电量（dumpsys battery）与剩余空间（df /data）并行查；Android 版本
+        优先用刷新时已取的 device.android_version，空时再并行取一次 getprop。
+        单台总超时 timeout_per_device 秒（默认 5 秒）：超时/查不到的项写
+        None（或沿用设备上已有值），绝不拖慢设备刷新、不拦安装。
+        返回 {"battery_level": int|None, "free_space_bytes": int|None,
+              "android_version": str, "last_seen_at": float|None}，
+        同时写回 device.battery_level / free_space_bytes / android_version。
+        """
+        def _battery():
+            try:
+                return self.client.battery_level(device.id, cancel=cancel,
+                                                 timeout=timeout_per_device)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("查 %s 电量失败：%s", device.id, exc)
+                return None
+
+        def _space():
+            try:
+                return self.client.free_space_bytes(device.id, cancel=cancel,
+                                                    timeout=timeout_per_device)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("查 %s 剩余空间失败：%s", device.id, exc)
+                return None
+
+        def _version():
+            if device.android_version:
+                return device.android_version
+            try:
+                return self.client.get_prop(
+                    device.id, "ro.build.version.release", cancel=cancel) or ""
+            except Exception as exc:  # noqa: BLE001
+                log.debug("查 %s Android 版本失败：%s", device.id, exc)
+                return ""
+
+        jobs = {"battery_level": _battery, "free_space_bytes": _space,
+                "android_version": _version}
+        out: dict = {"battery_level": None, "free_space_bytes": None,
+                     "android_version": device.android_version or ""}
+        deadline = time.monotonic() + max(0.1, timeout_per_device)
+        ex = ThreadPoolExecutor(max_workers=3)
+        try:
+            futs = {ex.submit(fn): key for key, fn in jobs.items()}
+            for fut, key in futs.items():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    out[key] = fut.result(timeout=remaining)
+                except Exception as exc:  # noqa: BLE001 - 超时/失败记 None
+                    log.debug("取 %s 的 %s 超时/失败：%s", device.id, key, exc)
+                    out[key] = None
+        finally:
+            # 不等超时任务跑完（否则 5 秒上限失效）；跑着的线程随解释器退出收尾。
+            ex.shutdown(wait=False, cancel_futures=True)
+        if out.get("battery_level") is not None:
+            device.battery_level = out["battery_level"]
+        if out.get("free_space_bytes") is not None:
+            device.free_space_bytes = out["free_space_bytes"]
+        if out.get("android_version"):
+            device.android_version = out["android_version"]
+        out["last_seen_at"] = device.last_seen_at or None
+        return out
 
     # -- WiFi -------------------------------------------------------------
     def connect_wifi(self, address: str,

@@ -19,7 +19,7 @@ import socket
 import subprocess
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 from ..logging_setup import get_logger
@@ -35,6 +35,40 @@ DEFAULT_TCP_TIMEOUT = 0.5
 BANNER_TIMEOUT = 1.5
 FALLBACK_SUBNET = "192.168.101.0/24"
 DEFAULT_CACHE_TTL_SECONDS = 600  # M9：10 分钟
+
+
+# ---------------------------------------------------------------------------
+# M2 v4：socket/编码导入预热——段错误根因修复（核心层）
+# ---------------------------------------------------------------------------
+# v3 只在 Qt 适配器（qt_app/core_adapter.py 的 _warm_up_socket）里做了单侧
+# 预热，Tk/CLI 走同一核心扫描时会重撞。根因：扫描线程池里第一次调
+# socket.create_connection/getaddrinfo 会懒加载 encodings，若撞上调用线程
+# 的 GC 可能段错误。修法：线程池创建前先在调用线程做一次 getaddrinfo，
+# 把懒加载提前做掉；同时把同一预热挂到线程池 initializer 上当第二道防线。
+# Qt/Tk/CLI 三路都走 scan_subnet/scan_with_cache 即自动受益；核心不 import
+# Qt/Tk。只做一次，失败也不影响扫描（预热失败就按原路跑）。
+_SOCKET_WARMUP_LOCK = threading.Lock()
+_SOCKET_WARMED_UP = False
+
+
+def warm_up_socket() -> None:
+    """在调用线程预热 socket/getaddrinfo 的懒加载导入（幂等，只做一次）。"""
+    global _SOCKET_WARMED_UP
+    with _SOCKET_WARMUP_LOCK:
+        if _SOCKET_WARMED_UP:
+            return
+        _SOCKET_WARMED_UP = True
+    try:
+        import encodings  # noqa: F401  (触发 encodings 包初始化)
+        import encodings.idna  # noqa: F401  (getaddrinfo 内部会用到)
+        socket.getaddrinfo("127.0.0.1", 2121)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("socket 预热失败（不影响扫描）：%s", exc)
+
+
+def _thread_warmup_initializer() -> None:
+    """线程池 initializer：每个工作线程开始前也跑一次预热（已预热过即空操作）。"""
+    warm_up_socket()
 
 
 # ---------------------------------------------------------------------------
@@ -368,6 +402,7 @@ def scan_subnet(subnet: str, ports: tuple[int, ...] = DEFAULT_PORTS,
     adb_devices：用于按 IP 关联 ADB 设备，显示型号；对不上写“未识别设备”
     （关联只在展示层，这里只填 matched_device_id）。
     """
+    warm_up_socket()  # M2 v4：线程池创建前在调用线程预热（Qt/Tk/CLI 同一路受益）
     hosts = parse_subnet(subnet)
     own_ip = local_ip()
     hosts = [h for h in hosts if h != own_ip]  # 跳过本机 IP
@@ -411,7 +446,8 @@ def scan_subnet(subnet: str, ports: tuple[int, ...] = DEFAULT_PORTS,
             if on_progress:
                 on_progress(scanned[0], total, len(results))
 
-    with ThreadPoolExecutor(max_workers=workers) as ex:
+    with ThreadPoolExecutor(max_workers=workers,
+                           initializer=_thread_warmup_initializer) as ex:
         futs = [ex.submit(_check, h) for h in hosts]
         for f in futs:
             if cancel_event is not None and cancel_event.is_set():
@@ -440,7 +476,11 @@ def scan_with_cache(subnet: str, cache: ScanCache,
     阶段 1：并发探缓存条目（TTL 内），确认的立即经 on_result 回传；
     阶段 2：始终全扫一次（缓存绝不能代替全扫），新设备实时追加。
     返回去重后的全部结果，并把结果写回缓存。
+
+    P2-16：阶段一逐条确认、每条之间检查取消标志；取消时立即返回已确认
+    的部分结果（已确认的不丢），不再等全部缓存条目探完，也不再进阶段二。
     """
+    warm_up_socket()  # M2 v4：线程池创建前在调用线程预热
     cached = cache.get_fresh()
     confirmed: list[FtpScanResult] = []
     if cached and not (cancel_event is not None and cancel_event.is_set()):
@@ -458,12 +498,40 @@ def scan_with_cache(subnet: str, cache: ScanCache,
                 return res
             return None
 
-        with ThreadPoolExecutor(max_workers=min(32, max(1, len(cached)))) as ex:
-            for res in ex.map(_confirm, cached):
+        # 逐条确认：每完成一条就收一条、每轮都检查取消，不用 ex.map 等全部。
+        ex = ThreadPoolExecutor(max_workers=min(32, max(1, len(cached))),
+                                initializer=_thread_warmup_initializer)
+        pending = {ex.submit(_confirm, entry) for entry in cached}
+        cancelled = False
+        while pending:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
+            done, pending = wait(pending, timeout=0.05,
+                                 return_when=FIRST_COMPLETED)
+            for fut in done:
+                try:
+                    res = fut.result()
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("缓存确认探针异常：%s", exc)
+                    continue
                 if res is not None:
                     confirmed.append(res)
-        if confirmed and on_result:
-            on_result(list(confirmed))
+                    if on_result:
+                        on_result([res])
+        # 取消：不等在途探针，立即返回已确认的部分结果（不丢）。
+        ex.shutdown(wait=not cancelled, cancel_futures=cancelled)
+        if cancelled:
+            if confirmed:
+                cache.put_many(confirmed)
+                cache.prune()
+            return confirmed
+    if cancel_event is not None and cancel_event.is_set():
+        # 阶段一结束、阶段二开始之间被取消：同样只返回已确认的，不再全扫。
+        if confirmed:
+            cache.put_many(confirmed)
+            cache.prune()
+        return confirmed
     confirmed_keys = {r.key for r in confirmed}
     phase2_on_result = None
     if on_result:

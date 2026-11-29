@@ -67,10 +67,16 @@ class DeviceInfo:
     props_fetched_at: float = 0.0
     remark: str = ""  # 用户备注名
     ftp_endpoint_key: str = ""  # 关联的 FTP 端点 key
+    # M4（v4）：设备分组，一台设备可进 0~n 个组；分组定义与映射存在 settings.json
+    groups: list[str] = field(default_factory=list)
     # M4：已装版本缓存 {包名: (versionName, versionCode)}，查不到为 (None, None)
     installed_versions: dict[str, tuple[str | None, int | None]] = field(default_factory=dict)
     installed_versions_at: float = 0.0
     free_space_bytes: int | None = None  # S1：df /data 剩余空间，未知为 None
+    # S8（v4）：电量百分比（0~100，未知为 None）与上次在线时间（epoch 秒，
+    # 从未在线为 0.0）；由 DeviceManager 维护，供设备卡片第二行展示。
+    battery_level: int | None = None
+    last_seen_at: float = 0.0
 
     @property
     def display_name(self) -> str:
@@ -79,6 +85,62 @@ class DeviceInfo:
     @property
     def serial_or_ip(self) -> str:
         return self.id
+
+    def to_dict(self) -> dict:
+        """序列化（只含元数据）。groups 缺失的旧记录由 from_dict() 补 []。"""
+        return {
+            "id": self.id,
+            "connection_type": self.connection_type.value,
+            "manufacturer": self.manufacturer,
+            "model": self.model,
+            "android_version": self.android_version,
+            "sdk_level": self.sdk_level,
+            "wifi_ip": self.wifi_ip,
+            "wifi_ips": list(self.wifi_ips),
+            "is_online": self.is_online,
+            "is_selected": self.is_selected,
+            "status": self.status.value,
+            "props_fetched_at": self.props_fetched_at,
+            "remark": self.remark,
+            "ftp_endpoint_key": self.ftp_endpoint_key,
+            "installed_versions": {
+                k: [v[0], v[1]] for k, v in self.installed_versions.items()},
+            "installed_versions_at": self.installed_versions_at,
+            "free_space_bytes": self.free_space_bytes,
+            "battery_level": self.battery_level,
+            "last_seen_at": self.last_seen_at,
+            "groups": list(self.groups),
+        }
+
+    @staticmethod
+    def from_dict(data: dict) -> "DeviceInfo":
+        """反序列化：没有 groups 字段的旧记录默认为 []（兼容旧数据）。"""
+        installed = {}
+        for k, v in (data.get("installed_versions") or {}).items():
+            if isinstance(v, (list, tuple)) and len(v) == 2:
+                installed[k] = (v[0], v[1])
+        return DeviceInfo(
+            id=data.get("id", ""),
+            connection_type=ConnectionType(data.get("connection_type", "USB")),
+            manufacturer=data.get("manufacturer", ""),
+            model=data.get("model", ""),
+            android_version=data.get("android_version", ""),
+            sdk_level=data.get("sdk_level"),
+            wifi_ip=data.get("wifi_ip", ""),
+            wifi_ips=list(data.get("wifi_ips") or []),
+            is_online=bool(data.get("is_online", False)),
+            is_selected=bool(data.get("is_selected", True)),
+            status=DeviceStatus(data.get("status", "UNKNOWN")),
+            props_fetched_at=float(data.get("props_fetched_at", 0) or 0),
+            remark=data.get("remark", ""),
+            ftp_endpoint_key=data.get("ftp_endpoint_key", ""),
+            installed_versions=installed,
+            installed_versions_at=float(data.get("installed_versions_at", 0) or 0),
+            free_space_bytes=data.get("free_space_bytes"),
+            battery_level=data.get("battery_level"),
+            last_seen_at=float(data.get("last_seen_at", 0) or 0),
+            groups=list(data.get("groups") or []),
+        )
 
 
 @dataclass
@@ -96,6 +158,15 @@ class ApkInfo:
     parse_status: ParseStatus = ParseStatus.FAILED
     parse_error: str = ""
     is_selected: bool = True
+    # M7：签名 SHA-256（META-INF 证书 DER 的 SHA-256；解析失败为 None，
+    # 详情显示“签名未知”，不拦安装）、权限、架构
+    signature_sha256: str | None = None
+    permissions: list[str] = field(default_factory=list)
+    abis: list[str] = field(default_factory=list)
+    # M8：分包检测结果
+    is_split: bool = False
+    split_kind: str | None = None  # "apks" / "xapk" / "apkm" / "zip-splits"
+    split_apks: list[str] = field(default_factory=list)
 
     @property
     def display_name(self) -> str:
@@ -205,6 +276,11 @@ class RunSummary:
     verified: int = 0    # M1：核对一致
     mismatch: int = 0    # M1：核对版本不符
     unverified: int = 0  # M1 核对查不到 + P0-2 FTP 未校验（分开计，不混入 success/pushed）
+    # M8：分包 memo 计数——分包任务同时计入 success/failed（保持 total /
+    # completed 不变量与 BatchEngine 合并口径），split_* 只说明其中有
+    # 几个是分包；普通成功 = success - split_success
+    split_success: int = 0
+    split_failed: int = 0
     started_at: float = 0.0
     ended_at: float = 0.0
     cancelled: bool = False

@@ -195,9 +195,19 @@ def test_scan_subnet_validation():
 def test_row_click_toggles_selection(win):
     win.device_panel.set_devices([_fake_device(), _fake_device(2)])
     assert win.device_panel.selected_count() == 2
-    item = win.device_panel.list.item(0)
+    item = _first_card_item(win.device_panel)
     win.device_panel._on_item_clicked(item)
     assert win.device_panel.selected_count() == 1
+
+
+def _first_card_item(panel):
+    """v4 M4：设备列表第 0 行现在是分组头，卡片从第 1 行起；取第一张卡片。"""
+    from adbinstall.qt_app.device_view import _Card
+    for i in range(panel.list.count()):
+        item = panel.list.item(i)
+        if isinstance(panel.list.itemWidget(item), _Card):
+            return item
+    raise AssertionError("设备列表里没有卡片")
 
 
 # ---------------------------------------------------------------------------
@@ -383,7 +393,7 @@ def test_disconnect_button_wired(win, monkeypatch):
     monkeypatch.setattr(core, "disconnect_device",
                         lambda dev: calls.append(dev.id) or True)
     win.device_panel.set_devices([_fake_wifi_device()])
-    item = win.device_panel.list.item(0)
+    item = _first_card_item(win.device_panel)
     card = win.device_panel.list.itemWidget(item)
     assert card is not None
     btn = next(b for b in card.findChildren(QPushButton) if b.text() == "断开")
@@ -782,3 +792,392 @@ def test_mixed_batch_engine_parallel(app, tmp_path, monkeypatch):
         win.close()
         core.settings.set("adb_path", old)
         core.settings.save()
+
+
+# ---------------------------------------------------------------------------
+# v4 Qt 接线（P1-1/P1-4/P1-5/P1-6/P2-12/P2-13/S2/S6/S7）
+# ---------------------------------------------------------------------------
+
+def test_scan_with_cache_returns_cached_first(app, tmp_path, monkeypatch):
+    """P1-1：第二次扫描先回传缓存结果再全扫（真实 ScanCache + 假探针）。"""
+    from adbinstall.ftp import scanner as _scanner
+    from adbinstall.models import FtpScanResult
+
+    def _fake_probe(host, ports, tcp_timeout=0.5):
+        return FtpScanResult(host=host, port=ports[0], banner="220 fake",
+                             auth_required=False)
+
+    monkeypatch.setattr(_scanner, "_probe_host", _fake_probe)
+    monkeypatch.setattr(core, "SCAN_CACHE_PATH", tmp_path / "ftp_scan_cache.json")
+    seen: list[list] = []
+
+    def _on_result(batch):
+        seen.append([r.host for r in batch])
+
+    first = core.scan_with_cache("10.255.255.0/30", on_result=_on_result)
+    assert len(first) == 2
+    assert (tmp_path / "ftp_scan_cache.json").exists()
+    seen.clear()
+    second = core.scan_with_cache("10.255.255.0/30", on_result=_on_result)
+    assert len(second) == 2
+    # 第二次扫描：缓存确认先回传（on_result 在全扫返回前就收到缓存条目；
+    # 阶段一逐条确认，每条一次 on_result，所以把多次回传拼起来比）
+    assert seen, "第二次扫描应先回传缓存结果"
+    cached_hosts = sorted(h for batch in seen for h in batch)
+    assert cached_hosts == sorted(r.host for r in second)
+
+
+def test_ftp_scan_worker_uses_scan_with_cache(app, monkeypatch):
+    """P1-1：FtpScanWorker 改调 scan_with_cache，不再直接调 scan_subnet。"""
+    from adbinstall.models import FtpScanResult
+    from adbinstall.qt_app.workers import FtpScanWorker, run_in_thread
+
+    calls: list = []
+
+    def _fake_scan_with_cache(subnet, ports=(2121, 21), workers=64,
+                              tcp_timeout=0.5, cancel_event=None,
+                              on_result=None, on_progress=None, adb_devices=None):
+        calls.append(subnet)
+        r = FtpScanResult(host="192.168.101.23", port=2121, banner="220 x",
+                          auth_required=False)
+        if on_result:
+            on_result([r])
+        if on_progress:
+            on_progress(1, 1, 1)
+        return [r]
+
+    monkeypatch.setattr(core, "scan_with_cache", _fake_scan_with_cache)
+    monkeypatch.setattr(
+        core, "scan_subnet",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("不应再直接调 scan_subnet")))
+    seen = {"found": [], "finished": False}
+    w = FtpScanWorker("192.168.101.0/24", 2121)
+    w.found.connect(lambda d: seen["found"].append(d))
+    w.scan_finished.connect(lambda rs: seen.__setitem__("finished", True))
+    run_in_thread(w)
+    assert _wait_until(lambda: seen["finished"], 10)
+    assert calls == ["192.168.101.0/24"]
+    assert seen["found"] == [{"host": "192.168.101.23", "port": 2121,
+                              "banner": "220 x", "auth_required": False,
+                              "matched_device_id": None, "rtt_ms": None}]
+
+
+def test_skip_one_task_via_signal(win, monkeypatch):
+    """P1-4：结果行右键“跳过这一项” -> 引擎 cancel_task，行标 SKIPPED。"""
+    rows = [
+        {"task_id": "d1|a1|ADB", "device": "小米 14", "device_id": "d1",
+         "apk": "微信 8.0.55", "mode": "ADB", "status": "RUNNING", "message": "",
+         "raw": "", "duration": None, "remote_path": "", "progress_text": "",
+         "verify": "", "installed_version": ""},
+        {"task_id": "d2|a1|ADB", "device": "红米", "device_id": "d2",
+         "apk": "微信 8.0.55", "mode": "ADB", "status": "PENDING", "message": "",
+         "raw": "", "duration": None, "remote_path": "", "progress_text": "",
+         "verify": "", "installed_version": ""},
+    ]
+    win.results_panel.set_tasks(rows)
+    win._task_rows = {r["task_id"]: r for r in rows}
+    win._total = 2
+    win._completed = 0
+    win.running = True
+
+    class StubRunner:
+        def __init__(self):
+            self.cancelled: list[str] = []
+
+        def cancel_task(self, task_id: str) -> bool:
+            self.cancelled.append(task_id)
+            return True
+
+    stub = StubRunner()
+    win._install_runner = stub
+    try:
+        # 在跑的跳过：调引擎 cancel_task，行标 SKIPPED，完成数 +1
+        win.results_panel.skip_one_requested.emit("d1|a1|ADB")
+        assert stub.cancelled == ["d1|a1|ADB"]
+        assert win._task_rows["d1|a1|ADB"]["status"] == "SKIPPED"
+        assert "已跳过" in win._task_rows["d1|a1|ADB"]["message"]
+        assert win._completed == 1
+        # 排队的跳过：同样标 SKIPPED
+        win.results_panel.skip_one_requested.emit("d2|a1|ADB")
+        assert win._task_rows["d2|a1|ADB"]["status"] == "SKIPPED"
+        assert win._completed == 2
+    finally:
+        win.running = False
+        win._install_runner = None
+
+
+def test_storage_precheck_blocks_start(win, tmp_path, monkeypatch):
+    """P1-5：空间不足时弹确认；点“否”不开始，点“是”继续跑。"""
+    from PySide6.QtWidgets import QMessageBox
+
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(b"PK\x03\x04" + b"\x00" * 100)
+    win.adb_ok = True
+    win.device_panel.set_devices([_fake_device()])
+    info = _fake_apk(str(apk))
+    win.apk_panel.items[str(apk)] = {"info": info, "checked": True}
+    win.apk_panel._order.append(str(apk))
+    win.apk_panel._rebuild()
+    win._on_selection_changed()
+    assert win.start_btn.isEnabled()
+    monkeypatch.setattr(
+        core, "storage_precheck_parallel",
+        lambda devices, apks, timeout=5.0: ["空间不足：小米 14 剩余 10.00 MB，"
+                                            "要装的 APK 共 1.00 KB"])
+    # 点“否”：不开始
+    monkeypatch.setattr(
+        "adbinstall.qt_app.main_window.QMessageBox.question",
+        lambda *a, **k: QMessageBox.No)
+    win._on_start_clicked()
+    assert not win.running
+    assert "空间不足" in win.start_reason.text()
+    # 点“是”：继续（_start_run 被 mock，只验证走到开始，不真跑引擎）
+    started: list = []
+    monkeypatch.setattr(win, "_start_run", lambda: started.append(True))
+    monkeypatch.setattr(
+        "adbinstall.qt_app.main_window.QMessageBox.question",
+        lambda *a, **k: QMessageBox.Yes)
+    win._on_start_clicked()
+    assert started == [True]
+
+
+def test_unverified_filter_and_summary(win):
+    """P1-6：筛选加“未校验”一项；汇总视图把 UNVERIFIED 计入失败并进缺包。"""
+    rows = [
+        {"task_id": "d1|a1|FTP", "device": "小米 14", "device_id": "d1",
+         "apk": "微信 8.0.55", "mode": "FTP", "status": "PUSHED", "message": "",
+         "raw": "", "duration": 8.2, "remote_path": "/sdcard/Download/微信.apk",
+         "progress_text": "", "verify": "", "installed_version": ""},
+        {"task_id": "d2|a1|FTP", "device": "红米", "device_id": "d2",
+         "apk": "微信 8.0.55", "mode": "FTP", "status": "UNVERIFIED", "message": "传完无法校验",
+         "raw": "", "duration": 3.1, "remote_path": "/sdcard/Download/微信.apk",
+         "progress_text": "", "verify": "", "installed_version": ""},
+        {"task_id": "d2|a2|FTP", "device": "红米", "device_id": "d2",
+         "apk": "支付宝 10.6.2", "mode": "FTP", "status": "FAILED", "message": "传包失败",
+         "raw": "", "duration": 1.0, "remote_path": "",
+         "progress_text": "", "verify": "", "installed_version": ""},
+    ]
+    win.results_panel.set_tasks(rows)
+    assert "未校验" in [win.results_panel.filter_combo.itemText(i)
+                        for i in range(win.results_panel.filter_combo.count())]
+    win.results_panel.filter_combo.setCurrentText("未校验")
+    assert win.results_panel.table.rowCount() == 1
+    assert win.results_panel.table.item(0, 1).text() == "微信 8.0.55"
+    assert "未校验" in win.results_panel.table.item(0, 3).text()
+    win.results_panel.filter_combo.setCurrentText("失败")
+    assert win.results_panel.table.rowCount() == 1  # “失败”只含 FAILED
+    win.results_panel.filter_combo.setCurrentText("全部")
+    assert win.results_panel.table.rowCount() == 3
+    summary = {r["device"]: r for r in win.results_panel.summary_rows()}
+    assert summary["红米"]["failed"] == 2  # FAILED + UNVERIFIED
+    assert "微信 8.0.55" in summary["红米"]["missing"]
+    assert "支付宝 10.6.2" in summary["红米"]["missing"]
+
+
+def test_settings_speed_limit_saved_and_wired(win, monkeypatch):
+    """P2-12：设置弹窗加限速项（MB/s，0=不限），值传给 FtpPushEngine。"""
+    from adbinstall.qt_app.dialogs import SettingsDialog
+    dlg = SettingsDialog(win)
+    assert hasattr(dlg, "ftp_speed_spin")
+    dlg.ftp_speed_spin.setValue(10)
+    dlg._save_and_accept()
+    try:
+        assert float(core.settings.get("ftp_speed_limit_mbps", 0)) == 10.0
+        engine = core.make_ftp_engine({}, 3, None, None, None)
+        assert engine.speed_limit_bps == 10 * 1024 * 1024
+        engine0 = core.make_ftp_engine({}, 3, None, None, None,
+                                       speed_limit_mbps=0)
+        assert engine0.speed_limit_bps == 0
+    finally:
+        core.settings.set("ftp_speed_limit_mbps", 0.0)
+        core.settings.save()
+
+
+def test_failure_action_button(win, monkeypatch):
+    """P2-13：失败行详情里按 errors.py 的 action 给一键动作按钮。"""
+    dev = _fake_device()
+    task = core.InstallTask(id="d1|a1|ADB", device=dev, apk=_fake_apk(),
+                            mode=core.InstallMode.ADB)
+    task.status = core.InstallStatus.FAILED
+    win._run_tasks = [task]
+    win._task_rows = {"d1|a1|ADB": {
+        "task_id": "d1|a1|ADB", "device": "小米 14", "device_id": "R5C0001",
+        "apk": "测试应用 1.0", "mode": "ADB", "status": "FAILED",
+        "message": "降级被拒",
+        "raw": "Failure [INSTALL_FAILED_VERSION_DOWNGRADE]",
+        "duration": 1.0, "remote_path": "", "progress_text": "",
+        "verify": "", "installed_version": ""}}
+    win.results_panel.set_tasks(list(win._task_rows.values()))
+    win.results_panel._on_row_clicked(0, 0)
+    assert win.results_panel.detail.isVisible()
+    assert win.results_panel.action_btn.isVisible()
+    assert "允许降级" in win.results_panel.action_btn.text()
+    # 点动作按钮：勾“允许降级”后重跑这一行
+    core.settings.set("allow_downgrade", False)
+    retried: list = []
+    monkeypatch.setattr(win, "_retry_task_ids",
+                        lambda ids: retried.append(list(ids)))
+    from PySide6.QtTest import QTest
+    QTest.mouseClick(win.results_panel.action_btn, Qt.LeftButton)
+    try:
+        assert core.settings.get("allow_downgrade") is True
+        assert retried == [["d1|a1|ADB"]]
+    finally:
+        core.settings.set("allow_downgrade", False)
+        core.settings.save()
+    # 空间不足类失败：动作是 free_space
+    win._task_rows["d1|a1|ADB"]["raw"] = \
+        "Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]"
+    win._task_rows["d1|a1|ADB"]["message"] = "空间不足"
+    win.results_panel.set_tasks(list(win._task_rows.values()))
+    win.results_panel._on_row_clicked(0, 0)
+    assert "剩余空间" in win.results_panel.action_btn.text()
+    # 无推荐动作的失败不显示按钮（FTP 默认 retry 除外，这里用 ADB 通用码）
+    win._task_rows["d1|a1|ADB"]["raw"] = "Failure [INSTALL_FAILED]"
+    win.results_panel.set_tasks(list(win._task_rows.values()))
+    win.results_panel._on_row_clicked(0, 0)
+    assert win.results_panel.action_btn.isVisible()
+    assert "FTP" in win.results_panel.action_btn.text()
+
+
+def test_rerun_last_button(win, tmp_path, monkeypatch):
+    """S6：首页“重跑上次”——最新历史原样恢复，缺失项确认后直接跑。"""
+    from PySide6.QtWidgets import QDialog
+    monkeypatch.setattr(core, "HISTORY_PATH", tmp_path / "history.json")
+    apk_file = tmp_path / "real.apk"
+    apk_file.write_bytes(b"PK\x03\x04" + b"\x00" * 100)
+    import time as _time
+    now = _time.time()
+    rec = core.record_history({
+        "started_at": now - 60, "ended_at": now, "duration": 60.0,
+        "mode": "adb", "preset": "", "total": 2,
+        "success": 1, "pushed": 0, "failed": 1, "skipped": 0,
+        "verified": 0, "mismatch": 0, "unverified": 0, "cancelled": False,
+        "by_mode": {},
+        "tasks": [
+            {"device_id": "R5C0001", "device_name": "小米 14",
+             "apk_path": str(apk_file), "package": "com.example.test",
+             "version_name": "1.0", "version_code": 1,
+             "mode": "ADB", "status": "SUCCESS", "status_text": "成功",
+             "verification": "UNCHECKED", "installed_version": None,
+             "duration": 8.0, "message": ""},
+            # 缺失项：设备不在了、APK 文件挪走了
+            {"device_id": "GONE123", "device_name": "旧手机",
+             "apk_path": "/tmp/gone.apk", "package": "com.example.gone",
+             "version_name": "2.0", "version_code": 2,
+             "mode": "ADB", "status": "FAILED", "status_text": "失败",
+             "verification": "UNCHECKED", "installed_version": None,
+             "duration": 1.0, "message": ""},
+        ]})
+    assert core.latest_history() is not None
+    win.device_panel.set_devices([_fake_device()])
+    monkeypatch.setattr(
+        "adbinstall.qt_app.main_window.PresetApplyDialog.exec",
+        lambda self: QDialog.Accepted)
+    started: list = []
+    monkeypatch.setattr(win, "_on_start_clicked", lambda: started.append(True))
+    win._on_rerun_last()
+    assert started == [True], "确认后应直接跑（只跑能找到的部分）"
+    assert str(apk_file) in win.apk_panel.items
+    assert win.device_panel.selected_count() == 1
+
+
+def test_rerun_last_no_history(win, monkeypatch):
+    """S6：没有历史时“重跑上次”提示，不跑。"""
+    from PySide6.QtWidgets import QMessageBox
+    monkeypatch.setattr(core, "HISTORY_PATH", "/tmp/definitely-no-history.json")
+    monkeypatch.setattr(core, "latest_history", lambda: None)
+    shown: list = []
+    monkeypatch.setattr(
+        "adbinstall.qt_app.main_window.QMessageBox.information",
+        lambda *a, **k: shown.append(True))
+    started: list = []
+    monkeypatch.setattr(win, "_on_start_clicked", lambda: started.append(True))
+    win._on_rerun_last()
+    assert shown and started == []
+
+
+def test_results_and_log_search(win):
+    """S7：结果表搜索（设备/APK/包名/状态）+ 日志抽屉搜索。"""
+    rows = [
+        {"task_id": "d1|a1|ADB", "device": "小米 14", "device_id": "d1",
+         "apk": "微信 8.0.55", "mode": "ADB", "status": "SUCCESS", "message": "",
+         "raw": "", "duration": 8.2, "remote_path": "", "progress_text": "",
+         "verify": "", "installed_version": ""},
+        {"task_id": "d2|a1|ADB", "device": "红米", "device_id": "d2",
+         "apk": "支付宝 10.6.2", "mode": "ADB", "status": "FAILED",
+         "message": "降级被拒", "raw": "Failure [INSTALL_FAILED_VERSION_DOWNGRADE]",
+         "duration": 3.1, "remote_path": "", "progress_text": "",
+         "verify": "", "installed_version": ""},
+    ]
+    win.results_panel.set_tasks(rows)
+    assert win.results_panel.table.rowCount() == 2
+    win.results_panel.search_edit.setText("红米")
+    assert win.results_panel.table.rowCount() == 1
+    assert win.results_panel.table.item(0, 0).text() == "红米"
+    win.results_panel.search_edit.setText("支付宝")
+    assert win.results_panel.table.rowCount() == 1
+    win.results_panel.search_edit.setText("失败")
+    assert win.results_panel.table.rowCount() == 1
+    win.results_panel.search_edit.setText("不存在的关键词")
+    assert win.results_panel.table.rowCount() == 0
+    win.results_panel.search_edit.setText("")
+    assert win.results_panel.table.rowCount() == 2
+    # 日志抽屉搜索
+    win.results_panel._on_log_toggle(True)
+    win.results_panel.add_log_line("小米 14 安装成功")
+    win.results_panel.add_log_line("红米 失败：降级被拒")
+    win.results_panel.log_search_edit.setText("红米")
+    text = win.results_panel.log_view.toPlainText()
+    assert "红米" in text and "小米" not in text
+    win.results_panel.log_search_edit.setText("")
+    assert "小米 14 安装成功" in win.results_panel.log_view.toPlainText()
+
+
+def test_ftp_browse_dialog_lists_dir_and_warns_overwrite(app, monkeypatch):
+    """S2：浏览远程目录能列目录、能选目标、能看到同名 APK 覆盖提示。"""
+    from adbinstall.qt_app.dialogs import FtpBrowseDialog
+
+    entries = [{"name": "Download", "size": None, "is_dir": True},
+               {"name": "app.apk", "size": 123, "is_dir": False}]
+    monkeypatch.setattr(core, "list_remote_dir",
+                        lambda ep, d="": list(entries))
+    dlg = FtpBrowseDialog(
+        None, endpoint={"host": "192.168.101.23", "port": 2121,
+                        "username": "anonymous", "password": "",
+                        "remote_dir": ""},
+        apk_names=["app.apk"])
+    try:
+        assert _wait_until(lambda: dlg.list_widget.count() == 2, 10)
+        assert "app.apk" in dlg.overwrite_lbl.text()
+        assert "覆盖" in dlg.overwrite_lbl.text()
+        # 双击文件夹进入 /Download
+        item = dlg.list_widget.item(0)
+        assert "[目录]" in item.text()
+        dlg._on_item_double_clicked(item)
+        assert _wait_until(lambda: dlg.path_edit.text() == "/Download", 10)
+        dlg._on_ok()
+        assert dlg.chosen_dir == "/Download"
+    finally:
+        dlg.close()
+
+
+def test_ftp_browse_dialog_list_failure_falls_back_to_manual(app, monkeypatch):
+    """S2：LIST 解析失败回落手填，不卡住。"""
+    from adbinstall.qt_app.dialogs import FtpBrowseDialog
+
+    def _boom(ep, d=""):
+        raise RuntimeError("LIST 失败：服务端不支持")
+
+    monkeypatch.setattr(core, "list_remote_dir", _boom)
+    dlg = FtpBrowseDialog(
+        None, endpoint={"host": "192.168.101.23", "port": 2121,
+                        "username": "anonymous", "password": "",
+                        "remote_dir": ""})
+    try:
+        assert _wait_until(lambda: "手动填写" in dlg.status_lbl.text(), 10)
+        dlg.path_edit.setText("/Download")
+        dlg._on_ok()
+        assert dlg.chosen_dir == "/Download"
+    finally:
+        dlg.close()

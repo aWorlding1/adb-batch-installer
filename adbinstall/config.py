@@ -59,11 +59,18 @@ class Settings:
     scan_workers: int = 64
     scan_tcp_timeout: float = 0.5
     device_remarks: dict = field(default_factory=dict)
+    # v4 M4：设备分组。device_groups 为分组名列表（定义顺序即界面展示顺序）；
+    # device_group_map 为设备 id -> 分组名列表（与 device_remarks 同处 settings.json）。
+    device_groups: list[str] = field(default_factory=list)
+    device_group_map: dict = field(default_factory=dict)
     global_concurrency: int = 8
     # v3 新增
     ftp_speed_limit_mbps: float = 0.0  # S12：每设备 FTP 限速 MB/s，0=不限
     scan_cache_ttl_seconds: int = 600  # M9：扫描缓存 10 分钟
     history_retention_days: int = 90  # M5：安装历史保留 90 天
+    # v4 新增（核心缺口代理）
+    theme_mode: str = "light"  # M10：follow_system/light/dark，默认 light 保持 v3 行为
+    track_devices_enabled: bool = False  # M9：插拔自动刷新，默认关闭
 
     def clamp(self) -> None:
         def _int(v, default):
@@ -90,6 +97,41 @@ class Settings:
             self.install_mode = "ADB"
         if self.theme not in ("Light", "Dark"):
             self.theme = "Light"
+        # M10：theme_mode 只认三档，非法值回落 light（保持 v3 行为）。
+        if str(self.theme_mode or "").strip().lower() not in (
+                "follow_system", "light", "dark"):
+            self.theme_mode = "light"
+        else:
+            self.theme_mode = str(self.theme_mode).strip().lower()
+        # M9：默认关闭；旧设置里可能是字符串，做一次布尔归一。
+        if isinstance(self.track_devices_enabled, str):
+            self.track_devices_enabled = self.track_devices_enabled.strip().lower() in (
+                "1", "true", "yes", "on")
+        else:
+            self.track_devices_enabled = bool(self.track_devices_enabled)
+        # v4 M4：分组名去重保序、去空白；映射只留已定义分组（删分组后残留自动清掉）；
+        # 映射里出现的分组自动补进定义列表（旧 settings 只有映射没有定义时也能恢复）。
+        seen: set[str] = set()
+        clean_groups: list[str] = []
+        for g in (self.device_groups or []):
+            g = str(g).strip()
+            if g and g not in seen:
+                seen.add(g)
+                clean_groups.append(g)
+        clean_map: dict = {}
+        for dev_id, gs in (self.device_group_map or {}).items():
+            keep = []
+            for g in (gs or []):
+                g = str(g).strip()
+                if g and g not in keep:
+                    keep.append(g)
+                    if g not in seen:
+                        seen.add(g)
+                        clean_groups.append(g)
+            if keep:
+                clean_map[str(dev_id)] = keep
+        self.device_groups = clean_groups
+        self.device_group_map = clean_map
 
 
 def default_settings_dir() -> Path:
@@ -116,7 +158,8 @@ class SettingsStore:
             if not isinstance(raw, dict):
                 raise ValueError("settings.json 顶层不是对象")
         except Exception as exc:  # noqa: BLE001 - 损坏隔离
-            stamp = time.strftime("%Y%m%d_%H%M%S")
+            stamp = (time.strftime("%Y%m%d_%H%M%S")
+                     + f"_{int(time.time() * 1000) % 1000:03d}_{time.time_ns() % 0xFFFF:04x}")
             self.corrupt_file = self.path.with_name(f"settings.corrupt.{stamp}.json")
             try:
                 self.path.replace(self.corrupt_file)

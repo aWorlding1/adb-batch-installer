@@ -12,11 +12,13 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
-    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-    QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
+    QFormLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+    QListWidget, QListWidgetItem, QMessageBox, QPushButton, QSpinBox,
+    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from ..apk.details import detail_rows
 from . import core_adapter as core
 
 
@@ -240,7 +242,61 @@ class SettingsDialog(QDialog):
         self.ftp_dir_edit = QLineEdit(s.get("ftp_remote_dir") or "")
         self.ftp_dir_edit.setPlaceholderText("留空为服务器根目录，如 /Download")
         f3.addRow("FTP 远程目录", self.ftp_dir_edit)
+        # P2-12：FTP 限速（MB/s，0=不限），保存后经 core_adapter.make_ftp_engine
+        # 传给 FtpPushEngine（speed_limit_mbps）。
+        self.ftp_speed_spin = QSpinBox()
+        self.ftp_speed_spin.setRange(0, 1000)
+        self.ftp_speed_spin.setSuffix(" MB/s（0=不限）")
+        try:
+            self.ftp_speed_spin.setValue(int(float(s.get("ftp_speed_limit_mbps", 0) or 0)))
+        except (TypeError, ValueError):
+            self.ftp_speed_spin.setValue(0)
+        f3.addRow("FTP 限速（每设备）", self.ftp_speed_spin)
         root.addWidget(g3)
+
+        # v4 M4：设备分组管理入口（选了“设置弹窗”，而非设备区右键菜单）。
+        # 改名时设备映射同步改名；删除分组只脱组，不删设备。
+        g4 = QGroupBox("设备分组（一台设备可进多个组；分组内设备增减后，"
+                       "按分组的预设复跑不用改）")
+        v4 = QVBoxLayout(g4)
+        self.group_list = QListWidget()
+        self.group_list.setMinimumHeight(80)
+        v4.addWidget(self.group_list)
+        self._refresh_group_list()
+        add_row = QHBoxLayout()
+        self.group_new_edit = QLineEdit()
+        self.group_new_edit.setPlaceholderText("新分组名，如“柜台组”")
+        add_row.addWidget(self.group_new_edit, 1)
+        add_btn = QPushButton("新增分组")
+        add_btn.clicked.connect(self._add_group)
+        add_row.addWidget(add_btn)
+        v4.addLayout(add_row)
+        mgmt_row = QHBoxLayout()
+        rename_btn = QPushButton("改名（设备映射同步改名）")
+        rename_btn.clicked.connect(self._rename_group)
+        mgmt_row.addWidget(rename_btn)
+        delete_btn = QPushButton("删除分组（设备只脱组，不删除）")
+        delete_btn.clicked.connect(self._delete_group)
+        mgmt_row.addWidget(delete_btn)
+        mgmt_row.addStretch()
+        v4.addLayout(mgmt_row)
+        root.addWidget(g4)
+
+        # v4 M9/M10：外观与设备（跟随系统主题 + USB 插拔自动刷新）。
+        g5 = QGroupBox("外观与设备")
+        f5 = QFormLayout(g5)
+        self.theme_combo = QComboBox()
+        self.theme_combo.addItem("跟随系统", "follow_system")
+        self.theme_combo.addItem("浅色", "light")
+        self.theme_combo.addItem("深色", "dark")
+        cur_mode = str(s.get("theme_mode", "light") or "light").strip().lower()
+        idx = self.theme_combo.findData(cur_mode)
+        self.theme_combo.setCurrentIndex(idx if idx >= 0 else 1)
+        f5.addRow("主题", self.theme_combo)
+        self.track_cb = QCheckBox("USB 插拔自动刷新（插上线就自动刷新设备列表；默认关闭）")
+        self.track_cb.setChecked(bool(s.get("track_devices_enabled", False)))
+        f5.addRow(self.track_cb)
+        root.addWidget(g5)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self._save_and_accept)
@@ -253,6 +309,54 @@ class SettingsDialog(QDialog):
             self, "选择 adb", "", "adb 可执行文件 (adb adb.exe);;所有文件 (*)")
         if path:
             self.adb_edit.setText(path)
+
+    # -- v4 M4：分组管理（即时生效并保存，不等点“确定”）-------------------
+    def _refresh_group_list(self) -> None:
+        self.group_list.clear()
+        for g in core.list_device_groups():
+            self.group_list.addItem(g)
+
+    def _selected_group(self) -> str:
+        item = self.group_list.currentItem()
+        return item.text() if item is not None else ""
+
+    def _add_group(self) -> None:
+        name = self.group_new_edit.text().strip()
+        if not name:
+            return
+        if not core.add_device_group(name):
+            QMessageBox.information(self, "新增分组", f"分组“{name}”已存在。")
+            return
+        self.group_new_edit.clear()
+        self._refresh_group_list()
+
+    def _rename_group(self) -> None:
+        old = self._selected_group()
+        if not old:
+            QMessageBox.information(self, "改名", "请先在列表里选一个分组。")
+            return
+        new, ok = QInputDialog.getText(self, "分组改名", f"把“{old}”改成：",
+                                       text=old)
+        if not ok or not new.strip():
+            return
+        if not core.rename_device_group(old, new.strip()):
+            QMessageBox.information(
+                self, "改名", f"改名失败：新名为空或已被“{new.strip()}”占用。")
+            return
+        self._refresh_group_list()
+
+    def _delete_group(self) -> None:
+        name = self._selected_group()
+        if not name:
+            QMessageBox.information(self, "删除分组", "请先在列表里选一个分组。")
+            return
+        if QMessageBox.question(
+                self, "删除分组",
+                f"删除分组“{name}”吗？组内设备只脱组，不会被删除。",
+                QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+            return
+        core.delete_device_group(name)
+        self._refresh_group_list()
 
     def _save_and_accept(self) -> None:
         core.settings.update(
@@ -268,6 +372,9 @@ class SettingsDialog(QDialog):
             adb_path=self.adb_edit.text().strip() or None,
             ftp_port=self.ftp_port_spin.value(),
             ftp_remote_dir=self.ftp_dir_edit.text().strip(),
+            ftp_speed_limit_mbps=float(self.ftp_speed_spin.value()),
+            theme_mode=self.theme_combo.currentData(),
+            track_devices_enabled=self.track_cb.isChecked(),
         )
         core.settings.save()
         self.accept()
@@ -278,10 +385,13 @@ class FtpDeviceDialog(QDialog):
 
     accepted_endpoint = Signal(dict)
 
-    def __init__(self, parent=None, preset: dict | None = None) -> None:
+    def __init__(self, parent=None, preset: dict | None = None,
+                 apk_names: list | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("手动添加 FTP 设备")
         self.setMinimumWidth(440)
+        # S2：本次要传的 APK 文件名（浏览远程目录时提示同名覆盖）
+        self._apk_names = list(apk_names or [])
         preset = preset or {}
         root = QVBoxLayout(self)
         f = QFormLayout()
@@ -302,7 +412,13 @@ class FtpDeviceDialog(QDialog):
         f.addRow("", self.remember_cb)
         self.dir_edit = QLineEdit(preset.get("remote_dir", core.settings.get("ftp_remote_dir", "")))
         self.dir_edit.setPlaceholderText("留空为服务器根目录")
-        f.addRow("远程目录", self.dir_edit)
+        # S2：传包前“浏览”远程目录（核心 list_remote_dir），选文件夹当目标
+        browse_btn = QPushButton("浏览…")
+        browse_btn.clicked.connect(self._on_browse_remote)
+        dir_row = QHBoxLayout()
+        dir_row.addWidget(self.dir_edit, 1)
+        dir_row.addWidget(browse_btn)
+        f.addRow("远程目录", dir_row)
         self.nick_edit = QLineEdit(preset.get("nickname", ""))
         self.nick_edit.setPlaceholderText("如“柜台 1 号”，可不填")
         f.addRow("备注名", self.nick_edit)
@@ -358,12 +474,146 @@ class FtpDeviceDialog(QDialog):
     def _on_test_done(self, ok: bool, msg: str) -> None:
         self.test_lbl.setText(("✓ " if ok else "✗ ") + msg)
 
+    def _on_browse_remote(self) -> None:
+        """S2：浏览设备 FTP 远程目录，选中的文件夹填回“远程目录”。"""
+        ep = self._endpoint()
+        if not ep["host"]:
+            self.test_lbl.setText("请先填 IP 地址。")
+            return
+        dlg = FtpBrowseDialog(self, endpoint=ep,
+                              apk_names=self._apk_names,
+                              start_dir=self.dir_edit.text().strip())
+        if dlg.exec():
+            self.dir_edit.setText(dlg.chosen_dir)
+
     def _on_ok(self) -> None:
         ep = self._endpoint()
         if not ep["host"] or not core.validate_ip_port(ep["host"]):
             self.test_lbl.setText("IP 格式不对，如 192.168.101.23。")
             return
         self.accepted_endpoint.emit(ep)
+        self.accept()
+
+
+class FtpBrowseDialog(QDialog):
+    """S2：FTP 远程目录浏览。调核心 FtpConnection.list_remote_dir（MLSD ->
+    NLST 回落）列出设备 FTP 目录，双击文件夹进入，选中的文件夹当传包目标；
+    目标目录里已有同名 APK 时提示覆盖；LIST 解析失败时不卡住，
+    报错后仍可在输入框里手动填写目录后点“确定”。
+
+    chosen_dir：用户确认的目标目录（"" 表示服务器根目录）。
+    """
+
+    def __init__(self, parent=None, endpoint: dict | None = None,
+                 apk_names: list | None = None, start_dir: str = "") -> None:
+        super().__init__(parent)
+        self.setWindowTitle("浏览远程目录")
+        self.setMinimumWidth(520)
+        self.endpoint = endpoint or {}
+        self.apk_names = list(apk_names or [])
+        self.chosen_dir = start_dir or (self.endpoint.get("remote_dir") or "")
+        self._entries: list[dict] = []
+        self._worker = None
+        self._thread = None
+        root = QVBoxLayout(self)
+        root.addWidget(QLabel(
+            f"设备 {self.endpoint.get('host', '')}:{self.endpoint.get('port', '')} "
+            "的 FTP 目录（双击文件夹进入）："))
+        self.path_edit = QLineEdit(self.chosen_dir)
+        self.path_edit.setPlaceholderText("/（服务器根目录）")
+        self.path_edit.returnPressed.connect(self._on_path_entered)
+        root.addWidget(self.path_edit)
+        self.list_widget = QListWidget()
+        self.list_widget.setMinimumHeight(220)
+        self.list_widget.itemDoubleClicked.connect(self._on_item_double_clicked)
+        root.addWidget(self.list_widget)
+        up_row = QHBoxLayout()
+        self.up_btn = QPushButton("上一级")
+        self.up_btn.clicked.connect(self._on_up)
+        up_row.addWidget(self.up_btn)
+        self.refresh_btn = QPushButton("刷新")
+        self.refresh_btn.clicked.connect(lambda: self._load(self.path_edit.text().strip()))
+        up_row.addWidget(self.refresh_btn)
+        up_row.addStretch()
+        root.addLayout(up_row)
+        self.status_lbl = QLabel("正在列出目录…")
+        self.status_lbl.setObjectName("hintLabel")
+        self.status_lbl.setWordWrap(True)
+        root.addWidget(self.status_lbl)
+        self.overwrite_lbl = QLabel("")
+        self.overwrite_lbl.setWordWrap(True)
+        root.addWidget(self.overwrite_lbl)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("选择此目录")
+        buttons.accepted.connect(self._on_ok)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+        self._load(self.chosen_dir)
+
+    # -- 内部 ----------------------------------------------------------------
+    def _load(self, remote_dir: str) -> None:
+        from .workers import FtpListWorker, run_in_thread
+        self.status_lbl.setText("正在列出目录…")
+        self.overwrite_lbl.setText("")
+        self.list_widget.clear()
+        self._worker = FtpListWorker(self.endpoint, remote_dir)
+        self._worker.done.connect(self._on_listed)
+        self._worker.failed.connect(self._on_list_failed)
+        self._thread = run_in_thread(self._worker)
+
+    def _on_listed(self, entries: list, remote_dir: str) -> None:
+        self._entries = entries
+        self.path_edit.setText(remote_dir)
+        self.list_widget.clear()
+        dirs = [e for e in entries if e.get("is_dir")]
+        files = [e for e in entries if not e.get("is_dir")]
+        for e in dirs + files:
+            prefix = "[目录] " if e.get("is_dir") else ""
+            item = QListWidgetItem(f"{prefix}{e.get('name', '')}")
+            item.setData(Qt.UserRole, e)
+            self.list_widget.addItem(item)
+        if not entries:
+            self.status_lbl.setText("该目录是空的。")
+        else:
+            self.status_lbl.setText(f"共 {len(entries)} 项。")
+        # 同名 APK 提示覆盖
+        names = {str(e.get("name", "")) for e in files}
+        clash = [n for n in self.apk_names if n in names]
+        if clash:
+            self.overwrite_lbl.setText(
+                "⚠ 该目录里已有同名 APK：" + "、".join(clash) + "，传包会覆盖它。")
+            self.overwrite_lbl.setStyleSheet("color: #B45309;")
+        else:
+            self.overwrite_lbl.setText("")
+
+    def _on_list_failed(self, msg: str) -> None:
+        # LIST 解析失败回落手填：报错、不卡住，输入框仍可手动填目录后点确定
+        self.status_lbl.setText(f"列不出远程目录：{msg}\n请在上方输入框手动填写目录后点“选择此目录”。")
+        self.list_widget.clear()
+
+    def _on_item_double_clicked(self, item: QListWidgetItem) -> None:
+        e = item.data(Qt.UserRole) or {}
+        if not e.get("is_dir"):
+            return
+        cur = self.path_edit.text().strip().strip("/")
+        nxt = f"{cur}/{e['name']}" if cur else str(e["name"])
+        self.path_edit.setText(f"/{nxt}")
+        self._load(f"/{nxt}")
+
+    def _on_up(self) -> None:
+        cur = self.path_edit.text().strip().strip("/")
+        if not cur:
+            return
+        parent = cur.rsplit("/", 1)[0]
+        nxt = f"/{parent}" if parent else ""
+        self.path_edit.setText(nxt)
+        self._load(nxt)
+
+    def _on_path_entered(self) -> None:
+        self._load(self.path_edit.text().strip())
+
+    def _on_ok(self) -> None:
+        self.chosen_dir = self.path_edit.text().strip()
         self.accept()
 
 
@@ -404,6 +654,44 @@ class RenameDialog(QDialog):
 
     def name(self) -> str:
         return self.edit.text().strip()
+
+
+class GroupAssignDialog(QDialog):
+    """v4 M4：给一台设备分配分组（多选 + 可当场新建分组）。"""
+
+    def __init__(self, parent=None, device_name: str = "",
+                 all_groups: list | None = None,
+                 current: list | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"设备分组：{device_name}")
+        self.setMinimumWidth(360)
+        root = QVBoxLayout(self)
+        root.addWidget(QLabel("勾选该设备所属的分组（可多选）："))
+        self._boxes: list[tuple[str, QCheckBox]] = []
+        for g in (all_groups or []):
+            cb = QCheckBox(g)
+            cb.setChecked(g in (current or []))
+            self._boxes.append((g, cb))
+            root.addWidget(cb)
+        if not all_groups:
+            root.addWidget(QLabel("还没有分组，在下面输入新分组名即可新建。"))
+        new_row = QHBoxLayout()
+        new_row.addWidget(QLabel("新建分组"))
+        self.new_edit = QLineEdit()
+        self.new_edit.setPlaceholderText("如“柜台组”，留空则不新建")
+        new_row.addWidget(self.new_edit, 1)
+        root.addLayout(new_row)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+    def groups(self) -> list[str]:
+        out = [g for g, cb in self._boxes if cb.isChecked()]
+        new = self.new_edit.text().strip()
+        if new and new not in out:
+            out.append(new)
+        return out
 
 
 class PresetApplyDialog(QDialog):
@@ -620,3 +908,57 @@ class HistoryDialog(QDialog):
             return
         if core.delete_history_entry(rec):
             self._reload()
+
+
+class ApkDetailsDialog(QDialog):
+    """M7：APK 详情弹窗。8 项齐全（包名、版本、版本码、最低/目标 SDK、
+    大小、签名 SHA-256、权限前 10、架构），分包多一行分包信息；
+    “复制包名 / 复制签名”按钮把对应值写进剪贴板。"""
+
+    def __init__(self, parent=None, apk=None) -> None:
+        super().__init__(parent)
+        self.apk = apk
+        self.setWindowTitle(f"APK 详情：{apk.file_name if apk else ''}")
+        self.setMinimumWidth(560)
+        root = QVBoxLayout(self)
+        form = QFormLayout()
+        self._copy_feedback = QLabel("")
+        self._copy_feedback.setObjectName("hintLabel")
+        for label, value in detail_rows(apk):
+            val_lbl = QLabel(value)
+            val_lbl.setWordWrap(True)
+            val_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            form.addRow(label, val_lbl)
+        root.addLayout(form)
+        if apk is not None and apk.is_split:
+            hint = QLabel("这是分包文件：安装需用 bundletool；本机没有 bundletool 时"
+                          "安装任务会直接失败并给出下载链接，不会假装装上。")
+            hint.setWordWrap(True)
+            hint.setObjectName("hintLabel")
+            root.addWidget(hint)
+        btns = QHBoxLayout()
+        self.copy_pkg_btn = QPushButton("复制包名")
+        self.copy_pkg_btn.clicked.connect(self._copy_package)
+        btns.addWidget(self.copy_pkg_btn)
+        self.copy_sig_btn = QPushButton("复制签名")
+        self.copy_sig_btn.clicked.connect(self._copy_signature)
+        btns.addWidget(self.copy_sig_btn)
+        btns.addStretch()
+        close_btn = QPushButton("关闭")
+        close_btn.clicked.connect(self.accept)
+        btns.addWidget(close_btn)
+        root.addLayout(btns)
+        root.addWidget(self._copy_feedback)
+
+    def _copy(self, text: str, what: str) -> None:
+        if not text:
+            self._copy_feedback.setText(f"没有可复制的{what}。")
+            return
+        QApplication.clipboard().setText(text)
+        self._copy_feedback.setText(f"已复制{what}。")
+
+    def _copy_package(self) -> None:
+        self._copy(self.apk.package_name or "", "包名")
+
+    def _copy_signature(self) -> None:
+        self._copy(self.apk.signature_sha256 or "", "签名 SHA-256")

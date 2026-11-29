@@ -344,9 +344,9 @@ def test_m4_installed_versions_parallel_cached_unknown():
     versions = mgr.get_installed_versions(devs, apks)
     assert versions["D1"]["com.example.app"] == ("1.0", 42)
     assert versions["D2"]["com.example.app"] == (None, None)  # 查不到写“未知”
-    rows = mgr.installed_version_report(devs, apks, versions)
-    assert rows[0]["relation"] == "older"  # 设备上 1.0 -> 要装 2.0，可升级
-    assert rows[1]["relation"] == "unknown"
+    # P2-11：installed_version_report 已删（零调用方死代码），对比逻辑
+    # 由调用方按 versions 字典做；这里只断言 versions 本身。
+    assert versions["D1"]["com.example.app"][1] < 43  # 设备上 1.0 -> 要装 2.0，可升级
     n_before = calls["n"]
     mgr.get_installed_versions(devs, apks)  # 60 秒缓存内不再查
     assert calls["n"] == n_before
@@ -358,8 +358,8 @@ def test_m4_same_version_relation():
             return ("1.0", 42)
 
     mgr = DeviceManager(client=StubClient())
-    rows = mgr.installed_version_report([_dev("D1")], [_apk("/a.apk")])
-    assert rows[0]["relation"] == "same"
+    versions = mgr.get_installed_versions([_dev("D1")], [_apk("/a.apk")])
+    assert versions["D1"]["com.example.app"] == ("1.0", 42)  # 与要装版本相同
 
 
 # ---------------------------------------------------------------------------

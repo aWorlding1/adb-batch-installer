@@ -34,6 +34,16 @@ log = get_logger(__name__)
 DEFAULT_FTP_PARALLEL = 3
 
 
+def join_remote_path(remote_dir: str | None, remote_name: str) -> str:
+    """P1-2：拼设备上路径——remote_dir 去首尾斜杠再拼，空则根目录开头。
+
+    绝不用 f"{remote_dir}{remote_name}"，否则 /sdcard/Download + app.apk
+    会拼成 /sdcard/Downloadapp.apk。
+    """
+    d = (remote_dir or "").strip("/")
+    return f"/{d}/{remote_name}" if d else f"/{remote_name}"
+
+
 class FtpPushEngine:
     def __init__(self, endpoints: dict[str, FtpEndpoint] | None = None,
                  ftp_parallel: int = DEFAULT_FTP_PARALLEL,
@@ -204,6 +214,13 @@ class FtpPushEngine:
         if not task.ftp_tmp_suffix:
             task.ftp_tmp_suffix = secrets.token_hex(4)
         self._emit_task(task, force=True)
+        # P2-6：apk 为 None 时提前判空给人话，绝不让
+        # "'NoneType' object has no attribute 'path'" 原样进 UI。
+        if task.apk is None:
+            task.status = InstallStatus.FAILED
+            task.message = "任务缺少 APK 文件信息，无法推送"
+            self._finish_task(task, force=True)
+            return
         ep = self.endpoint_for(task)
         if ep is None:
             task.status = InstallStatus.FAILED
@@ -235,8 +252,8 @@ class FtpPushEngine:
                 speed_limit_bps=self.speed_limit_bps)
             task.status = InstallStatus.PUSHED  # 已推送，待手动安装
             task.progress = 1.0
-            task.remote_path = f"{ep.remote_dir or '/'}{remote_name}"
-            task.message = (f"已推送到 {ep.remote_dir or '/'}{remote_name}，"
+            task.remote_path = join_remote_path(ep.remote_dir, remote_name)
+            task.message = (f"已推送到 {task.remote_path}，"
                             f"请在 MT 管理器里手动安装")
             task.raw_output = f"PUSHED {ep.host}:{ep.port} {remote_name}"
         except TransferCancelled:

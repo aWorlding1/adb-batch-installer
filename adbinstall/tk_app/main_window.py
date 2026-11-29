@@ -30,6 +30,9 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
+from ..apk.details import format_apk_details
+from ..core import groups as group_core
+from ..errors import translate_install_failure
 from ..logging_setup import get_logger
 from ..models import (
     ApkInfo,
@@ -62,9 +65,43 @@ RESULT_TEXT = {
     InstallStatus.FAILED: "✗ 失败",
     InstallStatus.SKIPPED: "已跳过",
     InstallStatus.PUSHED: "✓ 已送达，待手动安装",
+    InstallStatus.UNVERIFIED: "⚠ 未校验",
 }
 # FTP 模式下“安装中”应显示为“传输中”
 FTP_RUNNING_TEXT = "传输中"
+
+
+def result_matches_search(row: dict, query: str) -> bool:
+    """S7：结果行搜索（设备/APK/包名/状态/原因，大小写不敏感）。
+    query 为空时全部命中。row 是 results 里的 dict（device/apk/mode/
+    status/message/raw_output）。纯函数，可直接单元测试，不依赖 Tk。"""
+    q = (query or "").strip().lower()
+    if not q:
+        return True
+    hay = " ".join(str(row.get(k, "") or "") for k in
+                   ("device", "apk", "mode", "message", "raw_output"))
+    hay += " " + RESULT_TEXT.get(row.get("status"), str(row.get("status", "")))
+    return q in hay.lower()
+
+
+def log_line_matches(line: str, query: str) -> bool:
+    """S7：日志行搜索（设备/APK/关键词，大小写不敏感）。query 为空时全命中。"""
+    q = (query or "").strip().lower()
+    if not q:
+        return True
+    return q in (line or "").lower()
+
+
+def failure_action_for(row: dict) -> tuple[str, str]:
+    """P2-13：按核心 errors.translate_install_failure 给失败行的一键动作。
+    返回 (action, action_label)；无推荐动作时 action 为 "none"，label 为 ""。
+    只对 ADB 失败行有意义（FTP 行调本函数前由调用方过滤）。"""
+    raw = (row.get("raw_output") or "") or (row.get("message") or "")
+    try:
+        exc = translate_install_failure(raw)
+    except Exception:  # noqa: BLE001 - 翻译失败时不给动作按钮
+        return "none", ""
+    return exc.action or "none", exc.action_label or ""
 
 MT_GUIDE = (
     "在手机上开启 FTP 服务（只需做一次）：\n"
@@ -108,18 +145,93 @@ DARK = {"bg": "#202020", "card": "#2b2b2b", "text": "#e5e5e5",
         "warn": "#f59e0b", "ok": "#4ade80", "bad": "#f87171"}
 
 
+def _history_display_names(record: dict) -> tuple[list[str], list[str]]:
+    """历史记录的展示用设备/APK 名：优先从核心 tasks 明细取，其次回落到
+    旧格式记录里保留的 devices/apks 展示名（迁移进来的旧记录）。"""
+    tasks = record.get("tasks") or []
+    if tasks:
+        devs = sorted({(t.get("device_name") or t.get("device_id") or "")
+                       for t in tasks if isinstance(t, dict)} - {""})
+        apks = sorted({(t.get("package")
+                        or Path(t.get("apk_path") or "").name or "")
+                       for t in tasks if isinstance(t, dict)} - {""})
+        return devs, apks
+    return (list(record.get("devices") or []),
+            list(record.get("apks") or []))
+
+
+def _history_record_to_preset(record: dict) -> dict:
+    """历史记录 → 可 resolve 的核心预设形状 dict（设备 id + APK 包名/版本码/
+    路径）。核心 tasks 明细优先；旧格式记录回落到保留的 device_ids/apk_keys。"""
+    devices: list[dict] = []
+    apks: list[dict] = []
+    tasks = record.get("tasks") or []
+    if tasks:
+        for t in tasks:
+            if not isinstance(t, dict):
+                continue
+            devices.append({"device_id": t.get("device_id") or ""})
+            apks.append({"package_name": t.get("package") or "",
+                         "version_code": t.get("version_code"),
+                         "path": t.get("apk_path") or ""})
+    else:
+        for did in (record.get("device_ids") or []):
+            devices.append({"device_id": did})
+        for key in (record.get("apk_keys") or []):
+            parts = str(key).split("|")
+            code = None
+            if len(parts) >= 2 and parts[1] != "":
+                try:
+                    code = int(parts[1])
+                except ValueError:
+                    code = None
+            apks.append({"package_name": parts[0] if parts else "",
+                         "version_code": code,
+                         "path": parts[2] if len(parts) >= 3 else ""})
+    seen_dev: set[str] = set()
+    uniq_devices = []
+    for d in devices:
+        if d["device_id"] and d["device_id"] not in seen_dev:
+            seen_dev.add(d["device_id"])
+            uniq_devices.append(d)
+    seen_apk: set[tuple] = set()
+    uniq_apks = []
+    for a in apks:
+        key = (a["package_name"], a["version_code"], a["path"])
+        if key not in seen_apk:
+            seen_apk.add(key)
+            uniq_apks.append(a)
+    return {"name": "", "devices": uniq_devices, "apks": uniq_apks,
+            "options": {}, "mode": "mixed"}
+
+
 class TkApp:
     def __init__(self, root: tk.Tk, settings_store, app_root: Path):
         self.root = root
         self.store = settings_store
         self.settings = settings_store.load()
+        # v4 M10：跟随系统主题——启动时按 theme_mode 解析一次实际深浅
+        # （读不到回落 Light）；手动模式沿用 settings.theme。
+        if str(getattr(self.settings, "theme_mode", "light") or "light").strip().lower() == "follow_system":
+            try:
+                from ..core.system_theme import detect_system_theme
+                self.settings.theme = "Dark" if detect_system_theme() == "dark" else "Light"
+            except Exception:
+                pass
+        self._device_watcher = None  # v4 M9：adb track-devices 监听（默认关闭）
         self.app_root = Path(app_root)
         # P1-7：核心缺失即大声失败——启动时检查，缺任何模块/名字就抛错，
         # run_tk() 会弹框说明缺哪个模块并退出，绝不静默降级。
         missing = bridge.core_missing_summary(bridge.probe_core())
         if missing:
             raise RuntimeError("核心模块缺失，无法启动：\n" + "\n".join(missing))
-        # Tk 自有状态（预设 / 历史 / “不再提示”），与核心 settings.json 分开。
+        # v4 M3：首次启动把 tk_state.json 里的旧预设/历史迁进核心文件
+        # （与 Qt 共用 presets.json/history.json）；迁移失败只记日志，不拦启动。
+        try:
+            bridge.migrate_legacy_tk_state(self.store.path)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("迁移 Tk 旧预设/历史失败：%s", exc)
+        # Tk 自有状态只剩 Tk 专属项（如“不再提示”）；预设/历史走核心存储。
         self._tk_state = bridge.load_tk_state(self.store.path)
         self.event_q: queue.Queue[dict] = queue.Queue()
         self.runner = bridge.EngineRunner(self.event_q)
@@ -162,6 +274,15 @@ class TkApp:
         self._history_win: tk.Toplevel | None = None
         self._installed_win: tk.Toplevel | None = None
         self._installed_tree = None
+        # S7：日志全文（供搜索过滤重渲染）；S6/P1-5：待跑上下文与存储预检结果。
+        self._log_lines: list[str] = []
+        self._pending_run: dict | None = None
+        self._storage_warnings: dict[str, str] = {}
+        self._ftp_browse_win: tk.Toplevel | None = None
+        self._ftp_browse_listbox = None
+        self._ftp_browse_msg_var = None
+        self._ftp_browse_dir_var = None
+        self._ftp_browse_fields = None
         # DeviceManager 是有状态的（保留勾选与备注）：长期持有同一个实例，
         # adb 路径变了才重建。
         self.device_manager = None
@@ -177,10 +298,12 @@ class TkApp:
         self._build_ui()
         self._apply_mode_ui()
         self._update_counts()
+        self._update_rerun_last_state()
         self._update_empty_states()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         self._schedule_after(150, self._pump_queue)
         self._schedule_after(300, self._check_adb_status)
+        self._sync_device_watcher()  # v4 M9：设置里开了才监听，默认关闭
         self._log("Tk 模式启动。未安装 PySide6 时自动使用本界面；"
                   "安装 PySide6（pip install PySide6）可获得完整版。")
         if getattr(self.store, "corrupt_file", None):
@@ -263,6 +386,8 @@ class TkApp:
 
     def toggle_theme(self):
         self.settings.theme = "Dark" if self.settings.theme != "Dark" else "Light"
+        # 手动切换即离开“跟随系统”模式，改回显式浅色/深色。
+        self.settings.theme_mode = "dark" if self.settings.theme == "Dark" else "light"
         self._setup_style()
         self._build_note()
         self.theme_btn.configure(
@@ -280,6 +405,57 @@ class TkApp:
         except Exception as exc:  # noqa: BLE001 - 设置保存失败只记日志
             log.warning("设置保存失败：%s", exc)
 
+    def _apply_saved_theme(self) -> None:
+        """v4 M10：按 theme_mode 解析实际深浅并重应用样式。"""
+        mode = str(getattr(self.settings, "theme_mode", "light") or "light").strip().lower()
+        if mode == "follow_system":
+            try:
+                from ..core.system_theme import detect_system_theme
+                self.settings.theme = "Dark" if detect_system_theme() == "dark" else "Light"
+            except Exception:
+                self.settings.theme = "Light"
+        elif mode == "dark":
+            self.settings.theme = "Dark"
+        else:
+            self.settings.theme = "Light"
+        self._setup_style()
+        try:
+            self.theme_btn.configure(
+                text="☀ 浅色" if self.settings.theme == "Dark" else "🌙 深色")
+        except tk.TclError:
+            pass
+
+    def _sync_device_watcher(self) -> None:
+        """v4 M9：按设置启停 adb track-devices 监听（默认关闭）。
+
+        监听只往事件队列里放“设备集合变了”，刷新走主线程的
+        _refresh_devices（不重置选中和备注）。
+        """
+        enabled = bool(getattr(self.settings, "track_devices_enabled", False))
+        if enabled and self._device_watcher is None:
+            try:
+                from ..adb.locator import find_adb
+                from ..core.device_watcher import DeviceWatcher
+                adb_path = find_adb() or self._adb_path
+                if not adb_path:
+                    return
+                self._device_watcher = DeviceWatcher(
+                    adb_path,
+                    on_change=lambda _snap: self.event_q.put(
+                        {"kind": "devices_changed"}),
+                    on_error=lambda msg: self.event_q.put(
+                        {"kind": "log", "text": f"设备监听：{msg}"}))
+                self._device_watcher.start()
+            except Exception as exc:  # noqa: BLE001 - 监听起不来不拦启动
+                self._log(f"设备监听启动失败：{exc}")
+                self._device_watcher = None
+        elif not enabled and self._device_watcher is not None:
+            try:
+                self._device_watcher.stop()
+            except Exception:
+                pass
+            self._device_watcher = None
+
     def _save_tk_state(self):
         bridge.save_tk_state(self._tk_state, self.store.path)
 
@@ -290,11 +466,31 @@ class TkApp:
     def _append_log(self, text: str):
         if not hasattr(self, "log_text"):
             return
+        line = f"{time.strftime('%H:%M:%S')} {text}"
+        self._log_lines.append(line)
+        # S7：日志搜索过滤——不匹配当前搜索词的行只进全文列表，不进显示区。
+        if not log_line_matches(line, getattr(self, "log_search_var", None)
+                                and self.log_search_var.get() or ""):
+            log.info("%s", text)
+            return
         self.log_text.configure(state=tk.NORMAL)
-        self.log_text.insert(tk.END, f"{time.strftime('%H:%M:%S')} {text}\n")
+        self.log_text.insert(tk.END, line + "\n")
         self.log_text.see(tk.END)
         self.log_text.configure(state=tk.DISABLED)
         log.info("%s", text)
+
+    def _rebuild_log_view(self):
+        """S7：按当前日志搜索词重渲染日志区（全文在 _log_lines 里）。"""
+        if not hasattr(self, "log_text"):
+            return
+        query = self.log_search_var.get() if hasattr(self, "log_search_var") else ""
+        self.log_text.configure(state=tk.NORMAL)
+        self.log_text.delete("1.0", tk.END)
+        for line in self._log_lines:
+            if log_line_matches(line, query):
+                self.log_text.insert(tk.END, line + "\n")
+        self.log_text.see(tk.END)
+        self.log_text.configure(state=tk.DISABLED)
 
     # -- 界面搭建 -------------------------------------------------------------
     def _build_ui(self):
@@ -371,6 +567,10 @@ class TkApp:
                    command=self._save_preset_dialog).pack(side=tk.LEFT, padx=4)
         ttk.Button(presetbar, text="删除预设",
                    command=self._delete_preset).pack(side=tk.LEFT)
+        # S6：首页“重跑上次”——无历史记录时标灰（见 _update_rerun_last_state）。
+        self.rerun_last_btn = ttk.Button(presetbar, text="重跑上次",
+                                         command=self._rerun_last)
+        self.rerun_last_btn.pack(side=tk.LEFT, padx=4)
         ttk.Button(presetbar, text="安装历史…",
                    command=self._history_dialog).pack(side=tk.RIGHT)
         ttk.Button(presetbar, text="查已装版本",
@@ -383,13 +583,24 @@ class TkApp:
         rhead.pack(fill=tk.X)
         ttk.Label(rhead, text="安装结果", style="Step.TLabel").pack(side=tk.LEFT)
         self.filter_var = tk.StringVar(value="全部")
+        # P1-6 对照：筛选加“仅看未校验”，“仅看失败”包含 FAILED + UNVERIFIED。
         ttk.Combobox(rhead, textvariable=self.filter_var, values=("全部", "仅看失败",
-                      "仅看成功 / 已送达"), state="readonly", width=16).pack(side=tk.LEFT,
-                                                                            padx=8)
+                      "仅看未校验", "仅看成功 / 已送达"), state="readonly",
+                     width=16).pack(side=tk.LEFT, padx=8)
         self.filter_var.trace_add("write", lambda *a: self._rebuild_results())
+        # S7：结果表搜索框（设备/APK/包名/状态）。
+        self.result_search_var = tk.StringVar(value="")
+        search_entry = ttk.Entry(rhead, textvariable=self.result_search_var,
+                                 width=22)
+        search_entry.pack(side=tk.LEFT, padx=4)
+        search_entry.insert(0, "")
+        self.result_search_var.trace_add("write", lambda *a: self._rebuild_results())
         self.summary_toggle_btn = ttk.Button(rhead, text="按设备汇总",
                                              command=self._toggle_summary_view)
         self.summary_toggle_btn.pack(side=tk.LEFT)
+        # P1-4：结果行“跳过这一项”（另见右键菜单 _on_result_right_click）。
+        ttk.Button(rhead, text="跳过选中项",
+                   command=self._skip_selected_results).pack(side=tk.RIGHT)
         ttk.Button(rhead, text="仅重试失败项", command=self._retry_failed).pack(side=tk.RIGHT)
         ttk.Button(rhead, text="导出 CSV", command=self._export_csv).pack(side=tk.RIGHT,
                                                                           padx=5)
@@ -405,6 +616,7 @@ class TkApp:
                                     stretch=(cid in ("apk", "message")))
         self.result_tree.pack(fill=tk.BOTH, expand=True, pady=(4, 0))
         self.result_tree.bind("<Double-1>", self._on_result_double_click)
+        self.result_tree.bind("<Button-3>", self._on_result_right_click)
         self.result_empty_label = ttk.Label(res, text=RESULT_EMPTY,
                                             style="Muted.TLabel", wraplength=900,
                                             justify=tk.LEFT)
@@ -417,6 +629,11 @@ class TkApp:
         self.log_toggle_btn = ttk.Button(logbar, text="日志 ▸",
                                          command=self._toggle_log)
         self.log_toggle_btn.pack(side=tk.LEFT)
+        # S7：日志区搜索框（设备/APK/关键词）。
+        self.log_search_var = tk.StringVar(value="")
+        log_search = ttk.Entry(logbar, textvariable=self.log_search_var, width=22)
+        log_search.pack(side=tk.LEFT, padx=8)
+        self.log_search_var.trace_add("write", lambda *a: self._rebuild_log_view())
         self.status_var = tk.StringVar(value="就绪")
         ttk.Label(logbar, textvariable=self.status_var,
                   style="Muted.TLabel").pack(side=tk.LEFT, padx=8)
@@ -463,6 +680,21 @@ class TkApp:
         search.pack(fill=tk.X, pady=(0, 4))
         search.insert(0, "")
         self.device_search_var.trace_add("write", lambda *a: self._rebuild_devices())
+        # v4 M4（Tk 最小可用）：分组下拉筛选 + 按组全选/全不选（不要求折叠显示）。
+        group_row = ttk.Frame(pane, style="Card.TFrame")
+        group_row.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(group_row, text="分组", style="Card.TLabel").pack(side=tk.LEFT)
+        self.device_group_var = tk.StringVar(value="全部")
+        self.group_cb = ttk.Combobox(group_row, textvariable=self.device_group_var,
+                                     values=["全部"], state="readonly", width=14)
+        self.group_cb.pack(side=tk.LEFT, padx=4)
+        self.group_cb.bind("<<ComboboxSelected>>",
+                           lambda e: self._rebuild_devices())
+        ttk.Button(group_row, text="选该组",
+                   command=lambda: self._select_group_devices(True)).pack(side=tk.LEFT)
+        ttk.Button(group_row, text="取消该组",
+                   command=lambda: self._select_group_devices(False)).pack(side=tk.LEFT,
+                                                                           padx=4)
         ttk.Label(pane, text="点整行即可勾选 / 取消勾选；双击改备注。",
                   style="CardMuted.TLabel").pack(anchor=tk.W)
         self.device_tree = ttk.Treeview(
@@ -553,6 +785,8 @@ class TkApp:
         ttk.Button(btns, text="移除选中", command=self._remove_selected_apks).pack(side=tk.LEFT)
         ttk.Button(btns, text="清空全部", command=self._clear_apks).pack(side=tk.LEFT,
                                                                         padx=4)
+        # M7：详情按钮（与双击行等价；只读文本展示同样 8 项）
+        ttk.Button(btns, text="详情", command=self._show_apk_details).pack(side=tk.LEFT)
         self.apk_search_var = tk.StringVar(value="")
         ttk.Entry(pane, textvariable=self.apk_search_var).pack(fill=tk.X, pady=(0, 4))
         self.apk_search_var.trace_add("write", lambda *a: self._rebuild_apks())
@@ -570,6 +804,8 @@ class TkApp:
             self.apk_tree.column(cid, width=width, stretch=(cid in ("name", "package")))
         self.apk_tree.pack(fill=tk.BOTH, expand=True)
         self.apk_tree.bind("<Button-1>", self._on_apk_click)
+        # M7：双击行打开 APK 详情（只读文本，同样 8 项）
+        self.apk_tree.bind("<Double-Button-1>", self._show_apk_details)
         self.apk_tree.bind("<Delete>", lambda e: self._remove_selected_apks())
         self.apk_empty_label = ttk.Label(pane, text=APK_EMPTY,
                                          style="CardMuted.TLabel", wraplength=340,
@@ -683,15 +919,31 @@ class TkApp:
     def _rebuild_devices(self):
         tree = self.device_tree
         tree.delete(*tree.get_children())
+        self._refresh_group_filter()
         query = self.device_search_var.get().strip().lower()
+        # v4 M4：分组下拉筛选（"全部"不过滤；"未分组"只留无分组的设备）。
+        group_filter = self.device_group_var.get() if hasattr(
+            self, "device_group_var") else "全部"
         idx = 0
         for dev in self._current_devices():
-            hay = f"{dev.display_name} {dev.id} {dev.wifi_ip} {dev.model}".lower()
+            if group_filter and group_filter != "全部":
+                dev_groups = list(getattr(dev, "groups", None) or [])
+                if group_filter == "未分组":
+                    if dev_groups:
+                        continue
+                elif group_filter not in dev_groups:
+                    continue
+            hay = (f"{dev.display_name} {dev.id} {dev.wifi_ip} {dev.model} "
+                   f"{' '.join(getattr(dev, 'groups', None) or [])}").lower()
             if query and query not in hay:
                 continue
+            name = dev.display_name
+            dev_groups = list(getattr(dev, "groups", None) or [])
+            if dev_groups:
+                name = f"{name} [{ '、'.join(dev_groups)}]"
             tree.insert("", tk.END, iid=dev.id, values=(
                 "☑" if dev.is_selected else "☐",
-                dev.display_name,
+                name,
                 {"USB": "USB", "WIFI": "WiFi",
                  "FTP_ONLY": "FTP"}.get(dev.connection_type.value, dev.connection_type.value),
                 STATUS_TEXT.get(dev.status, dev.status.value),
@@ -699,6 +951,85 @@ class TkApp:
             idx += 1
         self._update_counts()
         self._update_empty_states()
+
+    # -- v4 M4：Tk 分组（最小可用）-------------------------------------------
+    def _group_names(self) -> list[str]:
+        """下拉里的分组名：settings 定义在先，设备上未定义的分组补在后面。"""
+        names = group_core.list_groups(self.settings)
+        for d in list(self.devices) + list(self.ftp_devices):
+            for g in (getattr(d, "groups", None) or []):
+                if g not in names:
+                    names.append(g)
+        return names
+
+    def _refresh_group_filter(self) -> None:
+        """刷新分组下拉选项；当前选中的分组被删了就回到“全部”。"""
+        if not hasattr(self, "group_cb"):
+            return
+        values = ["全部", "未分组"] + self._group_names()
+        current = self.device_group_var.get()
+        self.group_cb.configure(values=values)
+        if current not in values:
+            self.device_group_var.set("全部")
+
+    def _select_group_devices(self, value: bool) -> None:
+        """按组全选/全不选：只动当前分组筛选命中的设备（下拉为“全部”时
+        就是全部设备；为“未分组”时只动无分组的设备）。"""
+        group_filter = self.device_group_var.get()
+        changed = False
+        for d in self._current_devices():
+            dev_groups = list(getattr(d, "groups", None) or [])
+            if group_filter == "全部":
+                pass
+            elif group_filter == "未分组":
+                if dev_groups:
+                    continue
+            elif group_filter not in dev_groups:
+                continue
+            d.is_selected = value
+            changed = True
+        if changed:
+            self._rebuild_devices()
+        self.status_var.set(
+            f"已{'全选' if value else '取消选择'}分组“{group_filter}”的设备。")
+
+    def _set_device_groups_dialog(self, dev: DeviceInfo) -> None:
+        """右键“设置分组…”：多选框 + 可当场新建分组（Tk 最小可用版）。"""
+        win = tk.Toplevel(self.root)
+        win.title(f"设备分组：{dev.display_name}")
+        win.transient(self.root)
+        ttk.Label(win, text="勾选该设备所属的分组（可多选）：",
+                  wraplength=320).pack(anchor=tk.W, padx=10, pady=(8, 4))
+        vars_: list[tuple[str, tk.BooleanVar]] = []
+        for g in self._group_names():
+            var = tk.BooleanVar(value=g in (dev.groups or []))
+            vars_.append((g, var))
+            ttk.Checkbutton(win, text=g, variable=var).pack(anchor=tk.W, padx=10)
+        ttk.Label(win, text="新建分组（留空则不新建）：").pack(
+            anchor=tk.W, padx=10, pady=(8, 0))
+        new_var = tk.StringVar(value="")
+        ttk.Entry(win, textvariable=new_var, width=30).pack(
+            anchor=tk.W, padx=10, pady=(4, 8))
+
+        def _ok():
+            chosen = [g for g, v in vars_ if v.get()]
+            new = new_var.get().strip()
+            if new and new not in chosen:
+                chosen.append(new)
+            group_core.set_device_groups(self.settings, dev.id, chosen,
+                                         devices=list(self.devices)
+                                         + list(self.ftp_devices))
+            self._save_settings()
+            self._refresh_group_filter()
+            self._rebuild_devices()
+            win.destroy()
+
+        btns = ttk.Frame(win)
+        btns.pack(pady=(0, 10))
+        ttk.Button(btns, text="确定", command=_ok).pack(side=tk.LEFT, padx=4)
+        ttk.Button(btns, text="取消", command=win.destroy).pack(side=tk.LEFT)
+        win.grab_set()
+        self.root.wait_window(win)
 
     def _update_empty_states(self):
         if not hasattr(self, "device_empty_label"):
@@ -819,6 +1150,10 @@ class TkApp:
         menu = tk.Menu(self.root, tearoff=0)
         menu.add_command(label="改备注名",
                          command=lambda: self._on_device_double_click(event))
+        # v4 M4：右键设分组（Tk 侧唯一的分组分配入口；管理增删改名走 Qt 设置弹窗，
+        # 分组定义与映射都在 settings.json，Tk 改完 Qt 立即可见）。
+        menu.add_command(label="设置分组…",
+                         command=lambda: self._set_device_groups_dialog(dev))
         menu.add_command(label="复制序列号 / IP",
                          command=lambda: (self.root.clipboard_clear(),
                                           self.root.clipboard_append(dev.id)))
@@ -1008,7 +1343,10 @@ class TkApp:
 
     def _add_apk_files(self):
         paths = filedialog.askopenfilenames(
-            title="选择 APK 文件", filetypes=[("APK 文件", "*.apk"), ("全部文件", "*.*")])
+            title="选择 APK 文件",
+            filetypes=[("APK 文件", "*.apk"),
+                       ("分包文件", "*.apks *.xapk *.apkm"),
+                       ("全部文件", "*.*")])
         if paths:
             self._enqueue_apks(list(paths))
 
@@ -1020,14 +1358,18 @@ class TkApp:
 
         def _work():
             found: list[str] = []
-            for p in Path(folder).rglob("*.apk"):
+            # M8：文件夹递归也找分包容器（.apks/.xapk/.apkm）
+            for pat in ("*.apk", "*.apks", "*.xapk", "*.apkm"):
+                for p in Path(folder).rglob(pat):
+                    if len(found) >= 5000:
+                        break
+                    try:
+                        if p.is_file() and not p.is_symlink():
+                            found.append(str(p))
+                    except OSError:
+                        continue
                 if len(found) >= 5000:
                     break
-                try:
-                    if p.is_file() and not p.is_symlink():
-                        found.append(str(p))
-                except OSError:
-                    continue
             self.event_q.put({"kind": "apk_folder_found", "paths": found,
                               "folder": folder})
         threading.Thread(target=_work, daemon=True).start()
@@ -1058,9 +1400,13 @@ class TkApp:
                 continue
             version = apk.version_name or ("解析中…" if apk.parse_error == "解析中…"
                                            else "无法解析")
+            # M8：分包行在应用名后标“[分包]”
+            name = apk.app_name or apk.file_name
+            if apk.is_split:
+                name = f"{name} [分包]"
             tree.insert("", tk.END, iid=apk.path, values=(
                 "☑" if apk.is_selected else "☐",
-                apk.app_name or apk.file_name,
+                name,
                 version,
                 format_size(apk.file_size),
                 apk.package_name or "—"),
@@ -1085,6 +1431,26 @@ class TkApp:
         self._rebuild_apks()
         self.apk_tree.selection_set(iid)
         return "break"
+
+    # -- M7 APK 详情（Tk 最小可用：只读文本，同样 8 项，无复制按钮）--------
+    def _show_apk_details(self, event=None):
+        sel = self.apk_tree.selection()
+        iid = sel[0] if sel else (self.apk_tree.focus() or "")
+        apk = next((a for a in self.apks if a.path == iid), None)
+        if apk is None:
+            self.status_var.set("请先点选一个 APK，再看详情（或双击该行）。")
+            return
+        win = tk.Toplevel(self.root)
+        win.title(f"APK 详情：{apk.file_name}")
+        win.geometry("560x420")
+        win.transient(self.root)
+        text = tk.Text(win, wrap=tk.WORD)
+        text.insert("1.0", format_apk_details(apk))
+        text.configure(state=tk.DISABLED)
+        text.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        ttk.Button(win, text="关闭", command=win.destroy).pack(pady=(0, 10))
+        win.grab_set()
+        self.root.wait_window(win)
 
     # -- 弹窗：WiFi 连接 / 配对 ----------------------------------------------
     def _wifi_dialog(self):
@@ -1227,6 +1593,10 @@ class TkApp:
         ttk.Checkbutton(win, text="记住密码（明文存在本机设置文件中，仅本机可用）",
                         variable=self._ftp_remember_var).pack(anchor=tk.W, padx=10,
                                                              pady=(6, 0))
+        # S2：远程目录浏览入口（调核心 list_remote_dir；失败回落手填）。
+        ttk.Button(win, text="浏览远程目录…",
+                   command=lambda: self._ftp_browse_dialog(fields)).pack(
+                       anchor=tk.W, padx=10, pady=(6, 0))
         self._ftp_test_var = tk.StringVar(value="")
         ttk.Label(win, textvariable=self._ftp_test_var, wraplength=400,
                   justify=tk.LEFT).pack(anchor=tk.W, padx=10, pady=(4, 0))
@@ -1299,6 +1669,133 @@ class TkApp:
         win.destroy()
         self.status_var.set(f"已添加 FTP 设备 {ep.key}。")
 
+    # -- S2 远程目录浏览（只调核心 list_remote_dir）-------------------------
+    def _ftp_browse_dialog(self, fields: dict[str, tk.StringVar]):
+        host = fields["host"].get().strip()
+        try:
+            port = int(fields["port"].get())
+            if not 1 <= port <= 65535:
+                raise ValueError
+        except ValueError:
+            self._ftp_test_var.set("端口应在 1–65535 之间。")
+            return
+        if not host:
+            self._ftp_test_var.set("请先填 IP 地址。")
+            return
+        if self._ftp_browse_win is not None and self._ftp_browse_win.winfo_exists():
+            self._ftp_browse_win.lift()
+            return
+        win = tk.Toplevel(self.root)
+        self._ftp_browse_win = win
+        win.title("浏览远程目录")
+        win.geometry("520x420")
+        win.transient(self.root)
+        self._ftp_browse_fields = fields
+        start_dir = fields["remote_dir"].get().strip() or "/"
+        self._ftp_browse_dir_var = tk.StringVar(value=start_dir)
+        ttk.Label(win, textvariable=self._ftp_browse_dir_var,
+                  wraplength=500, justify=tk.LEFT).pack(anchor=tk.W,
+                                                        padx=10, pady=(8, 0))
+        self._ftp_browse_msg_var = tk.StringVar(value="正在列出远程目录…")
+        ttk.Label(win, textvariable=self._ftp_browse_msg_var, wraplength=500,
+                  justify=tk.LEFT).pack(anchor=tk.W, padx=10)
+        self._ftp_browse_listbox = tk.Listbox(win, height=14)
+        self._ftp_browse_listbox.pack(fill=tk.BOTH, expand=True,
+                                      padx=10, pady=6)
+        self._ftp_browse_listbox.bind("<Double-1>", self._ftp_browse_enter)
+        self._ftp_browse_entries: list[dict] = []
+        row = ttk.Frame(win)
+        row.pack(fill=tk.X, padx=10, pady=(0, 10))
+        ttk.Button(row, text="进入选中目录",
+                   command=self._ftp_browse_enter).pack(side=tk.LEFT)
+        ttk.Button(row, text="选择此目录为目标",
+                   command=self._ftp_browse_choose).pack(side=tk.LEFT, padx=6)
+        ttk.Button(row, text="取消",
+                   command=self._ftp_browse_close).pack(side=tk.RIGHT)
+        self._ftp_browse_refresh()
+
+    def _ftp_browse_endpoint(self):
+        fields = self._ftp_browse_fields or {}
+        host = fields.get("host").get().strip() if fields.get("host") else ""
+        try:
+            port = int(fields.get("port").get()) if fields.get("port") else 2121
+        except ValueError:
+            port = 2121
+        user = fields.get("user").get().strip() if fields.get("user") else "anonymous"
+        pw = fields.get("password").get() if fields.get("password") else ""
+        return FtpEndpoint(host=host, port=port, username=user or "anonymous",
+                           password=pw)
+
+    def _ftp_browse_refresh(self):
+        """按当前目录调核心列目录（后台线程，结果走 ftp_browse 事件）。"""
+        if getattr(self, "_ftp_browse_msg_var", None) is not None:
+            self._ftp_browse_msg_var.set("正在列出远程目录…")
+        current = self._ftp_browse_dir_var.get().strip() or "/"
+        threading.Thread(target=bridge.list_remote_dir_thread,
+                         args=(self._ftp_browse_endpoint(), current,
+                               self.event_q),
+                         daemon=True).start()
+
+    def _fill_ftp_browse_list(self, remote_dir: str, entries: list[dict]):
+        """ftp_browse 事件回来后填列表：目录在前；同名 APK 提示覆盖。"""
+        if getattr(self, "_ftp_browse_listbox", None) is None:
+            return
+        self._ftp_browse_entries = list(entries)
+        self._ftp_browse_dir_var.set(remote_dir or "/")
+        lb = self._ftp_browse_listbox
+        lb.delete(0, tk.END)
+        for e in sorted(entries, key=lambda x: (not x.get("is_dir"), x.get("name", ""))):
+            size = e.get("size")
+            label = (f"[目录] {e['name']}" if e.get("is_dir")
+                     else f"{e['name']}" + (f"（{format_size(size)}）"
+                                            if size is not None else ""))
+            lb.insert(tk.END, label)
+        # S2：显示已有的同名 APK，提示覆盖。
+        names = {e.get("name") for e in entries}
+        clash = sorted({a.file_name for a in self.apks
+                        if a.is_selected and a.file_name in names})
+        if clash:
+            self._ftp_browse_msg_var.set(
+                "注意：该目录已有同名文件 " + "、".join(clash) + "，传包会覆盖它。")
+        else:
+            self._ftp_browse_msg_var.set(
+                f"共 {len(entries)} 项。双击目录进入；点“选择此目录为目标”即用该目录。")
+
+    def _ftp_browse_enter(self, event=None):
+        lb = getattr(self, "_ftp_browse_listbox", None)
+        if lb is None:
+            return
+        sel = lb.curselection()
+        if not sel:
+            return
+        entry = self._ftp_browse_entries[sel[0]] \
+            if sel[0] < len(getattr(self, "_ftp_browse_entries", [])) else None
+        if entry is None or not entry.get("is_dir"):
+            return
+        current = (self._ftp_browse_dir_var.get() or "/").strip("/")
+        nxt = f"/{current}/{entry['name']}" if current else f"/{entry['name']}"
+        self._ftp_browse_dir_var.set(nxt)
+        self._ftp_browse_refresh()
+
+    def _ftp_browse_choose(self):
+        fields = getattr(self, "_ftp_browse_fields", None)
+        if fields is not None and "remote_dir" in fields:
+            fields["remote_dir"].set(
+                self._ftp_browse_dir_var.get().strip())
+            self.status_var.set(
+                f"远程目录已选为：{self._ftp_browse_dir_var.get().strip() or '/'}。")
+        self._ftp_browse_close()
+
+    def _ftp_browse_close(self):
+        win = getattr(self, "_ftp_browse_win", None)
+        self._ftp_browse_win = None
+        self._ftp_browse_listbox = None
+        if win is not None:
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+
     # -- 弹窗：设置 -------------------------------------------------------------
     def _settings_dialog(self):
         if self._settings_win is not None and self._settings_win.winfo_exists():
@@ -1367,6 +1864,14 @@ class TkApp:
                   wraplength=480, justify=tk.LEFT).pack(anchor=tk.W, padx=10)
         ftp_dir_var = tk.StringVar(value=s.ftp_remote_dir_default)
         ttk.Entry(win, textvariable=ftp_dir_var).pack(fill=tk.X, padx=10, pady=2)
+        # P2-12：FTP 限速（MB/s，0=不限），存 settings.ftp_speed_limit_mbps，
+        # 传给 FtpPushEngine（见 core_bridge.EngineRunner）。
+        speed_row = ttk.Frame(win)
+        speed_row.pack(fill=tk.X, padx=10, pady=2)
+        ttk.Label(speed_row, text="FTP 限速（MB/s，0=不限）").pack(side=tk.LEFT)
+        ftp_speed_var = tk.StringVar(value=str(s.ftp_speed_limit_mbps))
+        ttk.Entry(speed_row, textvariable=ftp_speed_var, width=8).pack(
+            side=tk.LEFT, padx=4)
         ttk.Checkbutton(win, text="记住 FTP 密码（明文存在本机设置文件中，仅本机可用）",
                         variable=vars_["ftp_remember_password"]).pack(anchor=tk.W,
                                                                      padx=10)
@@ -1380,6 +1885,22 @@ class TkApp:
         ttk.Label(scan_row, text="单点超时（秒）").pack(side=tk.LEFT)
         scan_t_var = tk.StringVar(value=str(s.scan_tcp_timeout))
         ttk.Entry(scan_row, textvariable=scan_t_var, width=6).pack(side=tk.LEFT, padx=4)
+        # v4 M9/M10：外观与设备（跟随系统主题 + USB 插拔自动刷新）。
+        ttk.Label(win, text="外观与设备", font=("", 11, "bold")).pack(anchor=tk.W,
+                                                                padx=10, pady=(10, 0))
+        theme_row = ttk.Frame(win)
+        theme_row.pack(fill=tk.X, padx=10, pady=2)
+        ttk.Label(theme_row, text="主题").pack(side=tk.LEFT)
+        theme_var = tk.StringVar(value={
+            "follow_system": "跟随系统", "light": "浅色", "dark": "深色",
+        }.get(str(getattr(s, "theme_mode", "light") or "light").strip().lower(), "浅色"))
+        ttk.Combobox(theme_row, textvariable=theme_var, width=10,
+                     state="readonly",
+                     values=["跟随系统", "浅色", "深色"]).pack(side=tk.LEFT, padx=4)
+        track_var = tk.BooleanVar(
+            value=bool(getattr(s, "track_devices_enabled", False)))
+        ttk.Checkbutton(win, text="USB 插拔自动刷新（插上线就自动刷新设备列表；默认关闭）",
+                        variable=track_var).pack(anchor=tk.W, padx=10)
         btns = ttk.Frame(win)
         btns.pack(fill=tk.X, padx=10, pady=14)
 
@@ -1394,6 +1915,11 @@ class TkApp:
             s.adb_path = adb_var.get().strip() or None
             s.ftp_remote_dir_default = ftp_dir_var.get().strip()
             try:
+                s.ftp_speed_limit_mbps = max(
+                    0.0, min(1000.0, float(ftp_speed_var.get())))
+            except ValueError:
+                pass
+            try:
                 s.scan_workers = int(scan_w_var.get())
             except ValueError:
                 pass
@@ -1401,7 +1927,12 @@ class TkApp:
                 s.scan_tcp_timeout = float(scan_t_var.get())
             except ValueError:
                 pass
+            s.theme_mode = {"跟随系统": "follow_system", "浅色": "light",
+                            "深色": "dark"}.get(theme_var.get(), "light")
+            s.track_devices_enabled = bool(track_var.get())
             self._save_settings()
+            self._apply_saved_theme()
+            self._sync_device_watcher()
             self._check_adb_status()
             win.destroy()
             self.status_var.set("设置已保存。")
@@ -1436,6 +1967,45 @@ class TkApp:
                     "以下 FTP 设备刚才扫描到、现在可能已下线，仍会尝试连接，"
                     "连不上时会标“已跳过”：\n" +
                     "\n".join(d.id for d in off[:5]))
+        # P1-5（S1）：ADB 设备先调一次 storage_precheck（每台最多等 5 秒，
+        # 查不到放行），在后台线程里跑，不冻界面；结果回来再决定是否开跑。
+        # FTP 专属批次不走这一步。
+        self._pending_run = {"adb_devs": adb_devs, "ftp_devs": ftp_devs,
+                             "apks": apks}
+        if adb_devs:
+            self.summary_var.set("正在预检设备剩余空间…")
+            self.status_var.set("正在预检设备剩余空间（每台最多 5 秒，查不到放行）…")
+            threading.Thread(target=bridge.storage_precheck_thread,
+                             args=(self._adb_path, adb_devs, apks, self.event_q),
+                             daemon=True).start()
+            return
+        self._begin_run_after_precheck([])
+
+    def _begin_run_after_precheck(self, storage_problems: list[str]):
+        """存储预检回来后的继续流程：超了的弹确认（取消则不开跑），
+        确认后继续的把问题记下来（行里已无处标红——任务行尚未建出，
+        确认文案与日志里明写哪台空间不足）。"""
+        pending = self._pending_run or {}
+        self._pending_run = None
+        adb_devs = pending.get("adb_devs", [])
+        ftp_devs = pending.get("ftp_devs", [])
+        apks = pending.get("apks", [])
+        if not adb_devs and not ftp_devs:
+            return
+        if storage_problems:
+            self._storage_warnings = dict(
+                getattr(self, "_storage_by_device", {}) or {})
+            if not messagebox.askyesno(
+                    "空间可能不足，仍要开始吗？",
+                    "存储预检发现以下问题：\n" +
+                    "\n".join(f"• {p}" for p in storage_problems) +
+                    "\n\n点“是”仍会尝试安装（装到一半可能失败），"
+                    "点“否”先去设备上清理空间。"):
+                self.status_var.set("已取消开始：设备空间不足，请先清理后再试。")
+                self._log("开始安装已取消（存储预检：空间不足）。")
+                return
+            self._log("存储预检有空间不足的设备，用户确认仍继续："
+                      + "；".join(storage_problems))
         # 混合批次（M3）：ADB 阶段先跑，FTP 阶段后跑；结果汇总时 SUCCESS 与
         # PUSHED 分开计，绝不混淆。
         self._run_phases = []
@@ -1486,7 +2056,8 @@ class TkApp:
             self.pause_btn.configure(text="继续")
             done = sum(1 for r in self.results.values()
                        if r["status"] in (InstallStatus.SUCCESS, InstallStatus.FAILED,
-                                          InstallStatus.SKIPPED, InstallStatus.PUSHED))
+                                          InstallStatus.SKIPPED, InstallStatus.PUSHED,
+                                          InstallStatus.UNVERIFIED))
             todo = len(self.results) - done
             self.summary_var.set(f"已暂停：已完成 {done} 个，待继续 {todo} 个。")
             self._log(f"已暂停：已完成 {done} 个，待继续 {todo} 个。")
@@ -1520,51 +2091,100 @@ class TkApp:
         pushed = sum(1 for r in rows if r["status"] == InstallStatus.PUSHED)
         failed = sum(1 for r in rows if r["status"] == InstallStatus.FAILED)
         skipped = sum(1 for r in rows if r["status"] == InstallStatus.SKIPPED)
+        # P1-6 对照：汇总里 UNVERIFIED 单独计数，不再被当成“成功/无事发生”。
+        unverified = sum(1 for r in rows
+                         if r["status"] == InstallStatus.UNVERIFIED)
+        unverified_text = f" · {unverified} 未校验" if unverified else ""
         if self._mixed_run:
             text = (f"完成：{ok} 成功 · {pushed} 已送达 · {failed} 失败 · "
-                    f"{skipped} 已跳过。失败的可以点“仅重试失败项”。"
+                    f"{skipped} 已跳过{unverified_text}。失败的可以点“仅重试失败项”。"
                     f"用时 {format_duration(elapsed)}")
         elif pushed and not ok:
-            if failed == 0 and skipped == 0:
+            if failed == 0 and skipped == 0 and unverified == 0:
                 text = (f"已送达 {pushed} 个文件到设备。请在设备上打开 MT 管理器安装。"
                         f"用时 {format_duration(elapsed)}")
             else:
-                text = (f"完成：已送达 {pushed} · 推送失败 {failed} · 已跳过 {skipped}。"
+                text = (f"完成：已送达 {pushed} · 推送失败 {failed} · 已跳过 {skipped}"
+                        f"{unverified_text}。"
                         f"失败的可以点“仅重试失败项”。用时 {format_duration(elapsed)}")
         else:
             total = len(rows)
-            if failed == 0 and skipped == 0 and total:
+            if failed == 0 and skipped == 0 and unverified == 0 and total:
                 text = f"全部完成：{total} 次安装全部成功，用时 {format_duration(elapsed)}。"
             else:
-                text = (f"完成：{ok} 成功 · {failed} 失败 · {skipped} 已跳过。"
+                text = (f"完成：{ok} 成功 · {failed} 失败 · {skipped} 已跳过"
+                        f"{unverified_text}。"
                         f"失败的可以点“仅重试失败项”。用时 {format_duration(elapsed)}")
         self.summary_var.set(text)
         self.status_var.set(text)
         self._log(text)
         self._append_history(elapsed)
+        self._update_rerun_last_state()
         self._start_verify()
 
     def _append_history(self, elapsed: float):
-        """M5：每次运行结束自动记一条历史（只存元数据，不存 APK 文件与密码）。"""
+        """M5：每次运行结束自动记一条历史（v4 M3：走核心 HistoryStore，
+        与 Qt 共用 history.json；只存元数据，不存 APK 文件与密码）。
+        记录形状与 Qt 一致（核心 build_run_record）；mode 写回 UI 模式串，
+        混合批次为小写 "mixed"（与 Qt 的写法一致，便于跨界面删/查）。"""
         rows = list(self.results.values())
-        record = {
-            "ended_at": time.time(),
-            "mode": "MIXED" if self._mixed_run else self.mode.value,
-            "devices": sorted({r["device"] for r in rows}),
-            "apks": sorted({r["apk"] for r in rows}),
-            "success": sum(1 for r in rows if r["status"] == InstallStatus.SUCCESS),
-            "pushed": sum(1 for r in rows if r["status"] == InstallStatus.PUSHED),
-            "failed": sum(1 for r in rows if r["status"] == InstallStatus.FAILED),
-            "skipped": sum(1 for r in rows if r["status"] == InstallStatus.SKIPPED),
-            "duration": elapsed,
-            # 重跑用：设备 id 与 APK 包名+版本码（路径变了也能按包名找回）。
-            "device_ids": sorted({self._device_id_of(r["device"]) for r in rows}),
-            "apk_keys": sorted({self._apk_key_of(r["apk"]) for r in rows}),
-        }
-        history = bridge.prune_history(
-            self._tk_state.get("history", []) + [record])
-        self._tk_state["history"] = history
-        self._save_tk_state()
+        tasks = list(self.runner.tasks)
+        try:
+            if tasks:
+                from ..models import RunSummary
+
+                def _ver_count(want: str) -> int:
+                    return sum(1 for t in tasks
+                               if str(getattr(getattr(t, "verification", None),
+                                              "value", "")) == want)
+
+                summary = RunSummary(
+                    mode=(InstallMode.FTP if self.mode == InstallMode.FTP
+                          else InstallMode.ADB),
+                    total=len(tasks),
+                    success=sum(1 for r in rows
+                                if r["status"] == InstallStatus.SUCCESS),
+                    pushed=sum(1 for r in rows
+                               if r["status"] == InstallStatus.PUSHED),
+                    failed=sum(1 for r in rows
+                               if r["status"] == InstallStatus.FAILED),
+                    skipped=sum(1 for r in rows
+                                if r["status"] == InstallStatus.SKIPPED),
+                    verified=_ver_count("VERIFIED"),
+                    mismatch=_ver_count("MISMATCH"),
+                    unverified=_ver_count("UNVERIFIED"),
+                    started_at=time.time() - elapsed,
+                    ended_at=time.time())
+                record = bridge.build_run_record(summary, tasks)
+            else:
+                # 引擎未产出任务对象时仍按核心记录形状记一条（任务明细为空）。
+                record = {
+                    "started_at": time.time() - elapsed,
+                    "ended_at": time.time(),
+                    "duration": round(elapsed, 2),
+                    "mode": self.mode.value,
+                    "preset": "",
+                    "total": len(rows),
+                    "success": sum(1 for r in rows
+                                   if r["status"] == InstallStatus.SUCCESS),
+                    "pushed": sum(1 for r in rows
+                                  if r["status"] == InstallStatus.PUSHED),
+                    "failed": sum(1 for r in rows
+                                  if r["status"] == InstallStatus.FAILED),
+                    "skipped": sum(1 for r in rows
+                                   if r["status"] == InstallStatus.SKIPPED),
+                    "verified": 0, "mismatch": 0, "unverified": 0,
+                    "cancelled": False, "by_mode": {}, "tasks": [],
+                    "device_ids": sorted({self._device_id_of(r["device"])
+                                          for r in rows}),
+                    "apk_keys": sorted({self._apk_key_of(r["apk"])
+                                        for r in rows}),
+                }
+            # 核心 RunSummary.mode 只有 ADB/FTP；build 后把 mode 改回 UI 模式串。
+            record["mode"] = "mixed" if self._mixed_run else self.mode.value.lower()
+            bridge.record_history_run(record, self.store.path)
+        except Exception as exc:  # noqa: BLE001 - 历史写失败不影响主流程
+            log.warning("写安装历史失败：%s", exc)
 
     def _device_id_of(self, display: str) -> str:
         for d in list(self.devices) + list(self.ftp_devices):
@@ -1606,6 +2226,56 @@ class TkApp:
                          args=(self._adb_path, checks, self.event_q),
                          daemon=True).start()
 
+    # -- P1-4 单任务取消：结果行“跳过这一项” -------------------------------
+    def _on_result_right_click(self, event):
+        tid = self.result_tree.identify_row(event.y)
+        if not tid or tid not in self.results or tid.startswith("summary|"):
+            return
+        r = self.results[tid]
+        if not self.running or r["status"] not in (
+                InstallStatus.PENDING, InstallStatus.RUNNING):
+            return
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label="跳过这一项",
+                         command=lambda: self._skip_task(tid))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _skip_selected_results(self):
+        sel = [iid for iid in self.result_tree.selection()
+               if iid in self.results and not iid.startswith("summary|")]
+        if not sel:
+            self.status_var.set("请先在结果表里选一行要跳过的任务。")
+            return
+        for tid in sel:
+            self._skip_task(tid)
+
+    def _skip_task(self, task_id: str) -> bool:
+        """P1-4：接核心 cancel_task。排队的直接标 SKIPPED；在跑的先标
+        “正在跳过…”，引擎中断后发来的 SKIPPED 事件再定稿（避免引擎
+        随后把行翻回 FAILED）。引擎里找不到该任务时返回 False。"""
+        row = self.results.get(task_id)
+        if row is None:
+            return False
+        if not self.running or row["status"] not in (
+                InstallStatus.PENDING, InstallStatus.RUNNING):
+            self.status_var.set("该任务已结束或未在运行，无法跳过。")
+            return False
+        if not bridge.skip_task(self.runner, task_id):
+            self.status_var.set("该任务不在当前运行引擎中，无法跳过。")
+            return False
+        if row["status"] == InstallStatus.PENDING:
+            row["status"] = InstallStatus.SKIPPED
+            row["message"] = "已跳过（手动跳过）"
+            self._rebuild_results()
+        else:
+            row["message"] = "正在跳过…"
+            self._rebuild_results()
+        self._log(f"已跳过任务：{row['device']} × {row['apk']}。")
+        return True
+
     def _retry_failed(self):
         failed = [r for r in self.results.values()
                   if r["status"] == InstallStatus.FAILED]
@@ -1631,14 +2301,19 @@ class TkApp:
             return
         stamp = time.strftime("%Y%m%d_%H%M%S")
         path = filedialog.asksaveasfilename(
-            title="导出 CSV", defaultextension=".csv",
+            title="导出结果", defaultextension=".csv",
             initialfile=f"install_log_{stamp}.csv",
-            filetypes=[("CSV 文件", "*.csv"), ("全部文件", "*.*")])
+            filetypes=[("CSV 文件", "*.csv"), ("HTML 报告", "*.html"),
+                       ("全部文件", "*.*")])
         if not path:
             return
         try:
-            # 只走核心导出（PUSHED 写“已推送”，不写“成功”）。
-            bridge.export_results_csv(tasks, Path(path))
+            if str(path).lower().endswith(".html"):
+                # v4 M6：HTML 汇总报告（单文件、内联样式，每台设备一行）。
+                bridge.export_results_html(tasks, Path(path))
+            else:
+                # 只走核心导出（PUSHED 写“已推送”，不写“成功”）。
+                bridge.export_results_csv(tasks, Path(path))
             self.status_var.set(f"已导出：{path}")
         except (OSError, ValueError) as exc:
             messagebox.showerror("导出失败", f"写文件失败：{exc}")
@@ -1667,9 +2342,10 @@ class TkApp:
         self._begin_phase(0)
 
     # -- 预设（M2）/ 历史（M5）/ 已装版本对比（M4）--------------------------
+    # v4 M3：预设与历史全部走核心存储（bridge → PresetStore/HistoryStore，
+    # 与 Qt 共用 presets.json/history.json）；tk_state.json 不再存这两项。
     def _preset_names(self) -> list[str]:
-        presets = self._tk_state.get("presets", {})
-        return sorted(presets) if isinstance(presets, dict) else []
+        return bridge.list_preset_names(self.store.path)
 
     def _save_preset_dialog(self):
         name = simpledialog.askstring("保存为预设", "给这次运行起个预设名（如“门店标配”）：",
@@ -1679,71 +2355,70 @@ class TkApp:
         name = name.strip()
         if not name:
             return
-        presets = self._tk_state.setdefault("presets", {})
-        presets[name] = {
-            "mode": self.mode.value,
-            "device_ids": [d.id for d in self.devices if d.is_selected]
-                          + [d.id for d in self.ftp_devices if d.is_selected],
-            "apk_keys": [f"{a.package_name or ''}|{a.version_code or ''}|{a.path}"
-                         for a in self.apks if a.is_selected],
-            "options": {"replace": self.settings.install_replace,
-                        "grant": self.settings.grant_permissions,
-                        "downgrade": self.settings.allow_downgrade,
-                        "test_only": self.settings.allow_test_packages,
-                        "launch_after": self.settings.launch_after_install},
-        }
-        self._save_tk_state()
+        try:
+            bridge.save_preset_from_selection(
+                name, list(self.devices) + list(self.ftp_devices),
+                list(self.apks),
+                {"replace": self.settings.install_replace,
+                 "grant": self.settings.grant_permissions,
+                 "downgrade": self.settings.allow_downgrade,
+                 "test_only": self.settings.allow_test_packages,
+                 "launch_after": self.settings.launch_after_install},
+                self.mode.value.lower(), self.store.path)
+        except ValueError as exc:
+            messagebox.showwarning("保存预设失败", str(exc))
+            return
         self.preset_cb.configure(values=self._preset_names())
         self.preset_var.set(name)
         self.status_var.set(f"已保存预设“{name}”。")
 
+    def _select_from_resolve(self, result: dict) -> list[str]:
+        """按核心 resolve() 的结果设置选中态；返回缺失项描述列表。
+        匹配规则与 Qt 一致（设备按序列号/IP/备注，APK 按包名+版本码；
+        与旧 Tk 的区别：APK 有版本码时不再按原路径回落——以核心为准）。"""
+        matched_dev_ids = {d.id for d in result["devices"]}
+        for d in list(self.devices) + list(self.ftp_devices):
+            d.is_selected = d.id in matched_dev_ids
+        matched_apk_ids = {id(a) for a in result["apks"]}
+        for a in self.apks:
+            a.is_selected = id(a) in matched_apk_ids
+        missing = [f"设备 {(f'分组“{d.group}”' if getattr(d, 'group', '') else (d.remark or d.device_id))} 不在当前列表"
+                   for d in result["missing_devices"]]
+        missing += [f"APK {a.package_name or a.path} 未找到"
+                    for a in result["missing_apks"]]
+        return missing
+
+    def _apply_preset_options(self, opts: dict):
+        """把预设里的安装选项写回设置。Qt 存 "test"/"launch"，旧 Tk 存
+        "test_only"/"launch_after"，两种键名都认。"""
+        if not opts:
+            return
+        self.settings.install_replace = bool(opts.get("replace", True))
+        self.settings.grant_permissions = bool(opts.get("grant", True))
+        self.settings.allow_downgrade = bool(opts.get("downgrade", False))
+        self.settings.allow_test_packages = bool(
+            opts.get("test_only", opts.get("test", False)))
+        self.settings.launch_after_install = bool(
+            opts.get("launch_after", opts.get("launch", False)))
+        self._save_settings()
+
     def _apply_preset(self):
         name = self.preset_var.get().strip()
-        presets = self._tk_state.get("presets", {})
-        if not name or name not in presets:
+        preset = bridge.load_preset(name, self.store.path) if name else None
+        if not name or preset is None:
             self.status_var.set("请先在预设下拉里选一个已保存的预设。")
             return
-        preset = presets[name]
-        missing: list[str] = []
-        # 设备按 id 匹配，找不到的列出来，不静默跳过。
-        wanted_devs = set(preset.get("device_ids", []))
-        for d in list(self.devices) + list(self.ftp_devices):
-            d.is_selected = d.id in wanted_devs
-        found_devs = {d.id for d in list(self.devices) + list(self.ftp_devices)}
-        missing += [f"设备 {x} 不在当前列表" for x in sorted(wanted_devs - found_devs)]
-        # APK 按包名+版本码匹配（路径变了也能找到），找不到再按原路径找。
-        by_pkg = {(a.package_name, str(a.version_code or "")): a for a in self.apks
-                  if a.package_name}
-        by_path = {a.path: a for a in self.apks}
-        wanted_apks = preset.get("apk_keys", [])
-        matched = 0
-        for key in wanted_apks:
-            parts = key.split("|")
-            pkg, code = (parts[0], parts[1]) if len(parts) >= 2 else (key, "")
-            path = parts[2] if len(parts) >= 3 else ""
-            apk = by_pkg.get((pkg, code)) or by_path.get(path)
-            if apk is None:
-                missing.append(f"APK {pkg or path} 未找到")
-            else:
-                apk.is_selected = True
-                matched += 1
-        # 未在预设里的 APK 取消选中（预设即“这次跑什么”）。
-        wanted_paths = {k.split("|")[2] for k in wanted_apks if k.count("|") >= 2}
-        wanted_pkgs = {(k.split("|")[0], k.split("|")[1]) for k in wanted_apks
-                       if "|" in k}
-        for a in self.apks:
-            if a.path not in wanted_paths and (a.package_name, str(a.version_code or "")) not in wanted_pkgs:
-                a.is_selected = False
-        opts = preset.get("options", {})
-        if opts:
-            self.settings.install_replace = bool(opts.get("replace", True))
-            self.settings.grant_permissions = bool(opts.get("grant", True))
-            self.settings.allow_downgrade = bool(opts.get("downgrade", False))
-            self.settings.allow_test_packages = bool(opts.get("test_only", False))
-            self.settings.launch_after_install = bool(opts.get("launch_after", False))
-            self._save_settings()
-        if preset.get("mode") in ("ADB", "FTP"):
-            self.mode = InstallMode(preset["mode"])
+        result = bridge.resolve_preset(
+            preset, list(self.devices) + list(self.ftp_devices),
+            list(self.apks), self.store.path)
+        missing = self._select_from_resolve(result)
+        self._apply_preset_options(preset.get("options", {}))
+        mode = str(preset.get("mode") or "").lower()
+        if mode == "adb":
+            self.mode = InstallMode.ADB
+        elif mode == "ftp":
+            self.mode = InstallMode.FTP
+        # "mixed" 不改 mode：混合由 ADB/FTP 两路的选中情况决定。
         self._apply_mode_ui()
         self._rebuild_devices()
         self._rebuild_apks()
@@ -1751,19 +2426,19 @@ class TkApp:
             messagebox.showwarning("预设里有缺失项",
                                    "以下预设内容当前找不到，已列出，未静默跳过：\n" +
                                    "\n".join(missing[:10]))
-        self.status_var.set(f"已应用预设“{name}”（{matched} 个 APK 已匹配）。"
+        self.status_var.set(f"已应用预设“{name}”（{len(result['apks'])} 个 APK 已匹配）。"
                             + (" 有缺失项，见弹窗。" if missing else ""))
 
     def _delete_preset(self):
         name = self.preset_var.get().strip()
-        presets = self._tk_state.get("presets", {})
-        if not name or name not in presets:
+        if not name:
             self.status_var.set("请先选一个要删除的预设。")
             return
         if not messagebox.askyesno("删除预设", f"确定删除预设“{name}”吗？"):
             return
-        del presets[name]
-        self._save_tk_state()
+        if not bridge.delete_preset(name, self.store.path):
+            self.status_var.set(f"预设“{name}”找不到了。")
+            return
         self.preset_cb.configure(values=self._preset_names())
         self.preset_var.set("")
         self.status_var.set(f"已删除预设“{name}”。")
@@ -1785,25 +2460,110 @@ class TkApp:
             tree.heading(cid, text=title)
             tree.column(cid, width=width, stretch=(cid in ("devices", "apks")))
         tree.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
-        history = self._tk_state.get("history", [])
-        for i, h in enumerate(reversed(history)):
-            tree.insert("", tk.END, iid=str(len(history) - 1 - i), values=(
-                time.strftime("%Y-%m-%d %H:%M", time.localtime(h.get("ended_at", 0))),
-                h.get("mode", ""),
-                f"{h.get('success', 0)} 成功 · {h.get('pushed', 0)} 已送达 · "
-                f"{h.get('failed', 0)} 失败 · {h.get('skipped', 0)} 跳过",
-                "、".join(h.get("devices", [])[:3]),
-                "、".join(h.get("apks", [])[:3])))
+        self._refresh_history_tree(tree)
         self._history_tree = tree
         row = ttk.Frame(win)
         row.pack(fill=tk.X, padx=10, pady=(0, 10))
         ttk.Button(row, text="重跑这批",
                    command=self._rerun_history).pack(side=tk.LEFT)
+        # S4：Tk 历史单条删除（抄 Qt 的 delete_history_entry，走核心接口）。
+        ttk.Button(row, text="删除选中",
+                   command=lambda: self._delete_history_selected(tree)).pack(
+                       side=tk.LEFT, padx=6)
         ttk.Button(row, text="关闭", command=win.destroy).pack(side=tk.RIGHT)
         ttk.Label(win, text="重跑：按设备 id 与 APK 包名+版本码匹配当前列表，"
                             "找不到的会列出来，不静默跳过。",
                   wraplength=720, justify=tk.LEFT).pack(anchor=tk.W, padx=10,
                                                        pady=(0, 8))
+
+    def _refresh_history_tree(self, tree) -> None:
+        """按核心 history.json 重填历史树（删除后刷新用）。"""
+        tree.delete(*tree.get_children())
+        history = bridge.list_history(100, self.store.path)
+        for i, h in enumerate(history):
+            devs, apks = _history_display_names(h)
+            tree.insert("", tk.END, iid=str(i), values=(
+                time.strftime("%Y-%m-%d %H:%M", time.localtime(h.get("ended_at", 0))),
+                str(h.get("mode", "")).upper(),
+                f"{h.get('success', 0)} 成功 · {h.get('pushed', 0)} 已送达 · "
+                f"{h.get('failed', 0)} 失败 · {h.get('skipped', 0)} 跳过",
+                "、".join(devs[:3]),
+                "、".join(apks[:3])))
+
+    def _delete_history_selected(self, tree) -> None:
+        """S4：删选中那一条历史（走核心 delete_history_entry，与 Qt 同接口；
+        删后 Qt 也看不到）。"""
+        sel = tree.selection()
+        if not sel:
+            self.status_var.set("请先在历史里选一条要删除的记录。")
+            return
+        history = bridge.list_history(100, self.store.path)
+        idx = int(sel[0])
+        if idx >= len(history):
+            return
+        rec = history[idx]
+        if not messagebox.askyesno(
+                "删除这条历史",
+                "确定删除这条安装历史吗？只删记录，不删 APK 文件。"):
+            return
+        if bridge.delete_history_entry(rec, self.store.path):
+            self._refresh_history_tree(tree)
+            self._update_rerun_last_state()
+            self.status_var.set("已删除该条历史记录。")
+        else:
+            self.status_var.set("删除失败：该条记录找不到了。")
+
+    def _update_rerun_last_state(self) -> None:
+        """S6：无历史记录时“重跑上次”按钮标灰；有记录时可用。"""
+        btn = getattr(self, "rerun_last_btn", None)
+        if btn is None:
+            return
+        try:
+            has = bool(bridge.list_history(1, self.store.path))
+        except Exception:  # noqa: BLE001 - 历史读失败时按无记录处理
+            has = False
+        btn.configure(state=tk.NORMAL if has else tk.DISABLED)
+
+    def _rerun_last(self):
+        """S6：首页“重跑上次”——读最新一条历史恢复上次设备+APK+选项，
+        缺失的标出来（弹窗列出），确认后才跑。"""
+        if self.running:
+            messagebox.showwarning("运行中", "请等当前批次跑完再重跑上次。")
+            return
+        history = bridge.list_history(1, self.store.path)
+        if not history:
+            messagebox.showinfo("没有上次运行", "还没有安装历史记录，无法重跑上次。")
+            self._update_rerun_last_state()
+            return
+        rec = history[0]
+        result = bridge.resolve_preset(
+            _history_record_to_preset(rec),
+            list(self.devices) + list(self.ftp_devices),
+            list(self.apks), self.store.path)
+        missing = self._select_from_resolve(result)
+        mode = str(rec.get("mode") or "").lower()
+        if mode == "adb":
+            self.mode = InstallMode.ADB
+        elif mode == "ftp":
+            self.mode = InstallMode.FTP
+        # "mixed" 不改 mode：混合由 ADB/FTP 两路的选中情况决定。
+        self._apply_mode_ui()
+        self._rebuild_devices()
+        self._rebuild_apks()
+        devs, apks = _history_display_names(rec)
+        when = time.strftime("%Y-%m-%d %H:%M",
+                             time.localtime(rec.get("ended_at", 0)))
+        detail = (f"上次运行（{when}，{str(rec.get('mode', '')).upper()}）：\n"
+                  f"设备：{'、'.join(devs[:5]) or '（无）'}\n"
+                  f"APK：{'、'.join(apks[:5]) or '（无）'}\n")
+        if missing:
+            # 缺失标红：弹窗里明写哪些设备/APK 不在了，确认后只跑能匹配上的。
+            detail += ("\n以下内容当前找不到（标红缺失），重跑时只跑能匹配上的：\n"
+                       + "\n".join(missing[:10]))
+        detail += "\n\n确认按上次的设备 + APK 重新跑一次吗？"
+        if not messagebox.askyesno("重跑上次", detail):
+            return
+        self._start_run()
 
     def _rerun_history(self):
         tree = getattr(self, "_history_tree", None)
@@ -1813,28 +2573,16 @@ class TkApp:
         if not sel:
             self.status_var.set("请先在历史里选一条记录。")
             return
-        history = self._tk_state.get("history", [])
+        history = bridge.list_history(100, self.store.path)
         idx = int(sel[0])
         if idx >= len(history):
             return
         rec = history[idx]
-        missing: list[str] = []
-        wanted_devs = set(rec.get("device_ids", []))
-        for d in list(self.devices) + list(self.ftp_devices):
-            d.is_selected = d.id in wanted_devs
-        found_devs = {d.id for d in list(self.devices) + list(self.ftp_devices)}
-        missing += [f"设备 {x} 不在当前列表" for x in sorted(wanted_devs - found_devs)]
-        by_pkg = {(a.package_name, str(a.version_code or "")): a for a in self.apks
-                  if a.package_name}
-        for key in rec.get("apk_keys", []):
-            parts = key.split("|")
-            apk = by_pkg.get((parts[0], parts[1] if len(parts) > 1 else ""))
-            if apk is None and len(parts) >= 3:
-                apk = next((a for a in self.apks if a.path == parts[2]), None)
-            if apk is None:
-                missing.append(f"APK {parts[0] or key} 未找到")
-            else:
-                apk.is_selected = True
+        result = bridge.resolve_preset(
+            _history_record_to_preset(rec),
+            list(self.devices) + list(self.ftp_devices),
+            list(self.apks), self.store.path)
+        missing = self._select_from_resolve(result)
         if self._history_win is not None:
             self._history_win.destroy()
         self._apply_mode_ui()
@@ -1910,13 +2658,23 @@ class TkApp:
             self._update_empty_states()
             return
         filt = self.filter_var.get()
+        # S7：结果表搜索词（设备/APK/包名/状态）。
+        search = self.result_search_var.get() \
+            if hasattr(self, "result_search_var") else ""
         idx = 0
         for tid in self.result_order:
             r = self.results[tid]
-            if filt == "仅看失败" and r["status"] != InstallStatus.FAILED:
+            # P1-6 对照：UNVERIFIED 不再隐身——“仅看失败”包含 FAILED +
+            # UNVERIFIED，另有“仅看未校验”单列。
+            if filt == "仅看失败" and r["status"] not in (
+                    InstallStatus.FAILED, InstallStatus.UNVERIFIED):
+                continue
+            if filt == "仅看未校验" and r["status"] != InstallStatus.UNVERIFIED:
                 continue
             if filt == "仅看成功 / 已送达" and r["status"] not in (
                     InstallStatus.SUCCESS, InstallStatus.PUSHED):
+                continue
+            if not result_matches_search(r, search):
                 continue
             status_text = RESULT_TEXT.get(r["status"], str(r["status"]))
             if r["status"] == InstallStatus.RUNNING and r["mode"] == "FTP":
@@ -1939,6 +2697,8 @@ class TkApp:
             tag = ("even" if idx % 2 == 0 else "odd",)
             if r["status"] == InstallStatus.FAILED:
                 tag = ("failed",)
+            elif r["status"] == InstallStatus.UNVERIFIED:
+                tag = ("pushed",)
             elif r["status"] == InstallStatus.PUSHED:
                 tag = ("pushed",)
             elif r["status"] == InstallStatus.SUCCESS:
@@ -1962,21 +2722,30 @@ class TkApp:
 
         def _sort_key(item):
             rows = item[1]
-            failed = sum(1 for r in rows if r["status"] == InstallStatus.FAILED)
+            failed = sum(1 for r in rows if r["status"] in (
+                InstallStatus.FAILED, InstallStatus.UNVERIFIED))
             return (-failed, item[0])
 
         idx = 0
         for device, rows in sorted(grouped.items(), key=_sort_key):
             ok = sum(1 for r in rows if r["status"] == InstallStatus.SUCCESS)
             pushed = sum(1 for r in rows if r["status"] == InstallStatus.PUSHED)
-            failed = sum(1 for r in rows if r["status"] == InstallStatus.FAILED)
+            # P1-6 对照：UNVERIFIED 计入失败并进“缺了哪个包”，不再漏计。
+            failed = sum(1 for r in rows if r["status"] in (
+                InstallStatus.FAILED, InstallStatus.UNVERIFIED))
+            unverified = sum(1 for r in rows
+                             if r["status"] == InstallStatus.UNVERIFIED)
             skipped = sum(1 for r in rows if r["status"] == InstallStatus.SKIPPED)
             missing = [r["apk"] for r in rows
-                       if r["status"] in (InstallStatus.FAILED, InstallStatus.SKIPPED)]
+                       if r["status"] in (InstallStatus.FAILED,
+                                          InstallStatus.SKIPPED,
+                                          InstallStatus.UNVERIFIED)]
             total = len(rows)
             status_text = (f"{ok} 成功 · {pushed} 已送达 · {failed} 失败 · "
                            f"{skipped} 跳过" if (pushed or ok) else
                            f"{failed} 失败 · {skipped} 跳过")
+            if unverified:
+                status_text += f"（其中 {unverified} 未校验）"
             msg = ("缺：" + "、".join(missing)) if missing else "全部齐了" if total else ""
             tag = ("failed",) if failed else ("ok",) if ok or pushed else (
                 "even" if idx % 2 == 0 else "odd",)
@@ -2023,7 +2792,66 @@ class TkApp:
             ttk.Button(row, text="卸载旧版再装",
                        command=lambda: self._uninstall_and_reinstall(tid, win)
                        ).pack(side=tk.LEFT, padx=6)
+        # P2-13：失败行详情里按核心 action/action_label 给一键动作按钮
+        # （uninstall_reinstall 已有 M6 按钮，不重复给）。
+        if r["status"] == InstallStatus.FAILED and r["mode"] == "ADB":
+            action, label = failure_action_for(r)
+            if action not in ("none", "", "uninstall_reinstall") and label:
+                ttk.Button(row, text=label,
+                           command=lambda a=action: self._do_failure_action(
+                               a, tid, win)).pack(side=tk.LEFT, padx=6)
         ttk.Button(row, text="关闭", command=win.destroy).pack(side=tk.RIGHT)
+
+    def _do_failure_action(self, action: str, task_id: str,
+                           detail_win: tk.Toplevel):
+        """P2-13：一键动作的执行（只对用户点的这一行生效）。
+        retry_*：先改对应设置再只重跑这一行；reconnect：刷新设备；
+        authorize/free_space/replace_apk：给明确下一步（不自动做危险操作）；
+        switch_ftp：切到 FTP 模式；retry：只重跑这一行。"""
+        if action == "retry_downgrade":
+            self.settings.allow_downgrade = True
+            self._save_settings()
+            detail_win.destroy()
+            self._rerun_single(task_id)
+        elif action == "retry_replace":
+            self.settings.install_replace = True
+            self._save_settings()
+            detail_win.destroy()
+            self._rerun_single(task_id)
+        elif action == "retry_test_only":
+            self.settings.allow_test_packages = True
+            self._save_settings()
+            detail_win.destroy()
+            self._rerun_single(task_id)
+        elif action == "uninstall_reinstall":
+            # _uninstall_and_reinstall 自己做二次确认并关详情窗，这里不先关。
+            self._uninstall_and_reinstall(task_id, detail_win)
+        elif action == "retry":
+            detail_win.destroy()
+            self._rerun_single(task_id)
+        elif action == "reconnect":
+            detail_win.destroy()
+            self.status_var.set("正在刷新设备，请稍候…")
+            self._refresh_devices()
+        elif action == "authorize":
+            messagebox.showinfo("去手机上点允许",
+                                "在手机弹窗上点“允许 USB 调试”，然后点“刷新设备”"
+                                "再重试这一行。")
+        elif action == "free_space":
+            detail_win.destroy()
+            messagebox.showinfo("清理空间后重试",
+                                "请到设备上清理存储空间（删不用的应用/文件）后，"
+                                "再点“仅重试失败项”重试这一行。")
+        elif action == "replace_apk":
+            detail_win.destroy()
+            self._add_apk_files()
+        elif action == "switch_ftp":
+            detail_win.destroy()
+            self.mode_var.set("FTP 推包")
+            self._on_mode_change()
+            self.status_var.set("已切换到 FTP 推包：请选中 FTP 设备后重新传包。")
+        else:
+            self.status_var.set(f"该失败没有一键动作（{action}）。")
 
     def _uninstall_and_reinstall(self, task_id: str, detail_win: tk.Toplevel):
         """M6：二次确认后先 adb uninstall，再对这一行重装一次。
@@ -2082,6 +2910,10 @@ class TkApp:
             self.adb_status_var.set(event.get("text", ""))
             if event.get("path"):
                 self._adb_path = event["path"]
+        elif kind == "devices_changed":
+            # v4 M9：插拔导致设备集合变化 → 刷新列表（安装进行中不刷新）。
+            if not self._closing and not self.running:
+                self._refresh_devices()
         elif kind == "devices":
             self._refreshing = False
             devices = event.get("devices", [])
@@ -2089,7 +2921,10 @@ class TkApp:
             for d in devices:
                 if d.id in remarks and not d.remark:
                     d.remark = remarks[d.id]
+            # v4 M4：刷新后按 settings.json 的映射回填分组（与备注名同理）。
+            group_core.apply_groups_to_devices(self.settings, devices)
             self.devices = devices
+            self._refresh_group_filter()
             self._rebuild_devices()
             online = sum(1 for d in devices if d.is_online)
             unauth = sum(1 for d in devices if d.status == DeviceStatus.UNAUTHORIZED)
@@ -2215,6 +3050,30 @@ class TkApp:
             self.scan_btn.configure(state=tk.NORMAL)
             self.scan_cancel_btn.configure(state=tk.DISABLED)
             self.scan_status_var.set(f"扫描失败：{event.get('detail', '')}")
+        elif kind == "storage_precheck_done":
+            # P1-5：S1 预检回来——有问题弹确认（在 _begin_run_after_precheck
+            # 里），没问题直接开跑；预检线程失败时 problems 为空，即放行。
+            self._storage_by_device = event.get("by_device", {}) or {}
+            self._begin_run_after_precheck(event.get("problems", []) or [])
+        elif kind == "ftp_browse":
+            # S2：远程目录列出来了，填进浏览弹窗（弹窗已关则只记日志）。
+            entries = event.get("entries", []) or []
+            win = getattr(self, "_ftp_browse_win", None)
+            if win is not None and win.winfo_exists():
+                self._fill_ftp_browse_list(event.get("remote_dir", ""), entries)
+            else:
+                self._log(f"远程目录 {event.get('remote_dir', '')}："
+                          f"{len(entries)} 项。")
+        elif kind == "ftp_browse_error":
+            # S2：LIST 解析失败——回落手填，不卡住（浏览弹窗里明说）。
+            detail = event.get("detail", "")
+            win = getattr(self, "_ftp_browse_win", None)
+            if win is not None and win.winfo_exists() \
+                    and getattr(self, "_ftp_browse_msg_var", None) is not None:
+                self._ftp_browse_msg_var.set(
+                    f"列不出远程目录（服务端可能不支持 MLSD/NLST）：{detail}"
+                    "请直接手填远程目录。")
+            self.status_var.set(f"远程目录浏览失败，已回落手填：{detail}")
         elif kind == "core_missing":
             self.status_var.set(event.get("detail", "核心调用失败"))
             self._append_log(event.get("detail", ""))
@@ -2344,7 +3203,8 @@ class TkApp:
         if status == InstallStatus.RUNNING:
             self._task_started.setdefault(task_id, time.monotonic())
         elif status in (InstallStatus.SUCCESS, InstallStatus.FAILED,
-                        InstallStatus.SKIPPED, InstallStatus.PUSHED):
+                        InstallStatus.SKIPPED, InstallStatus.PUSHED,
+                        InstallStatus.UNVERIFIED):
             started = self._task_started.get(task_id)
             if started:
                 row["duration"] = time.monotonic() - started
@@ -2358,18 +3218,30 @@ class TkApp:
                          if r["status"] == InstallStatus.PUSHED)
             failed = sum(1 for r in self.results.values()
                          if r["status"] == InstallStatus.FAILED)
+            unverified = sum(1 for r in self.results.values()
+                             if r["status"] == InstallStatus.UNVERIFIED)
+            unverified_text = f" · 未校验 {unverified}" if unverified else ""
             if self.mode == InstallMode.FTP:
                 self.summary_var.set(f"进度 {completed}/{total} · "
-                                     f"已送达 {pushed} · 失败 {failed}")
+                                     f"已送达 {pushed} · 失败 {failed}"
+                                     f"{unverified_text}")
             else:
                 self.summary_var.set(f"进度 {completed}/{total} · "
-                                     f"成功 {ok} · 失败 {failed}")
+                                     f"成功 {ok} · 失败 {failed}"
+                                     f"{unverified_text}")
         self._rebuild_results()
 
     # -- 关闭 -------------------------------------------------------------------
     def on_close(self):
         if self._closing:
             return
+        # v4 M9：先停插拔监听（后台线程）。
+        if self._device_watcher is not None:
+            try:
+                self._device_watcher.stop()
+            except Exception:
+                pass
+            self._device_watcher = None
         if self.running:
             if not messagebox.askyesno("正在运行",
                                        "安装 / 推送正在进行，确定要退出吗？"

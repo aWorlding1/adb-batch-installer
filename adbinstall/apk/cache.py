@@ -108,7 +108,14 @@ class ApkCache:
                       target_sdk=entry.get("target_sdk"),
                       icon_bytes=icon_bytes,
                       parse_status=ParseStatus(entry.get("parse_status", "FAILED")),
-                      parse_error=entry.get("parse_error", ""))
+                      parse_error=entry.get("parse_error", ""),
+                      # M7/M8：签名、权限、架构、分包信息随缓存往返
+                      signature_sha256=entry.get("signature_sha256"),
+                      permissions=list(entry.get("permissions") or []),
+                      abis=list(entry.get("abis") or []),
+                      is_split=bool(entry.get("is_split", False)),
+                      split_kind=entry.get("split_kind"),
+                      split_apks=list(entry.get("split_apks") or []))
         return apk
 
     def put(self, apk: ApkInfo) -> None:
@@ -122,7 +129,14 @@ class ApkCache:
                  "version_code": apk.version_code, "min_sdk": apk.min_sdk,
                  "target_sdk": apk.target_sdk,
                  "parse_status": apk.parse_status.value,
-                 "parse_error": apk.parse_error}
+                 "parse_error": apk.parse_error,
+                 # M7/M8
+                 "signature_sha256": apk.signature_sha256,
+                 "permissions": list(apk.permissions or []),
+                 "abis": list(apk.abis or []),
+                 "is_split": apk.is_split,
+                 "split_kind": apk.split_kind,
+                 "split_apks": list(apk.split_apks or [])}
         if apk.icon_bytes and len(apk.icon_bytes) <= ICON_MAX_BYTES:
             entry["icon_bytes_b64"] = base64.b64encode(apk.icon_bytes).decode("ascii")
         with self._lock:

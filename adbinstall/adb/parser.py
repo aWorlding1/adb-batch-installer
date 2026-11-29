@@ -125,5 +125,20 @@ def parse_df_free_space(output: str) -> int | None:
     return None
 
 
+def parse_battery_level(output: str) -> int | None:
+    """解析 `dumpsys battery` 输出的 level 行，返回 0~100 的电量百分比。
+
+    典型输出含 `  level: 87`；找不到或越界返回 None（不拦安装）。
+    """
+    m = re.search(r"(?m)^\s*level:\s*(\d+)\s*$", output or "")
+    if not m:
+        return None
+    try:
+        level = int(m.group(1))
+    except ValueError:
+        return None
+    return level if 0 <= level <= 100 else None
+
+
 def parse_monkey_output(output: str) -> bool:
     return "Events injected: 1" in output

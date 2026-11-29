@@ -26,6 +26,8 @@ from dataclasses import dataclass, field
 
 from ..adb.client import AdbClient
 from ..adb.installer import install_apk
+from ..apk.bundletool import (find_bundletool, install_split_apks,
+                              missing_bundletool_message)
 from ..errors import AdbCancelledError, AdbTimeoutError, InstallFailed
 from ..logging_setup import get_logger
 from ..models import (ApkInfo, ConnectionType, DeviceInfo, DeviceStatus, InstallMode,
@@ -52,6 +54,9 @@ class InstallOptions:
     wifi_concurrency: int = DEFAULT_WIFI_CONCURRENCY
     global_concurrency: int = GLOBAL_CONCURRENCY
     verify_after_install: bool = True  # M1：装后核对版本（默认开）
+    # M8：bundletool 显式路径；None = 自动查找（PATH / adb 旁）；
+    # 找不到时分包任务直接失败并提示下载链接，绝不假装安装
+    bundletool_path: str | None = None
 
 
 def resolve_mode(device: DeviceInfo) -> InstallMode:
@@ -233,13 +238,16 @@ class InstallEngine:
                 "verified": self.summary.verified,
                 "mismatch": self.summary.mismatch,
                 "unverified": self.summary.unverified,
+                "split_success": self.summary.split_success,
+                "split_failed": self.summary.split_failed,
                 "duration": self.summary.duration,
                 "cancelled": self.summary.cancelled,
                 "paused": self.summary.paused,
                 "by_mode": self.summary.by_mode}))
 
     # -- M1 装后核对 --------------------------------------------------------
-    def _verify_one(self, task: InstallTask) -> VerificationStatus:
+    def _verify_one(self, task: InstallTask,
+                    timeout: float = VERIFY_TIMEOUT) -> VerificationStatus:
         """核对一个任务：设备上版本 vs APK 版本。查不到/超时 -> UNVERIFIED。"""
         if self._verifier is not None:
             try:
@@ -253,7 +261,7 @@ class InstallEngine:
             return VerificationStatus.UNVERIFIED
         try:
             vn, vc = self.client.get_installed_version(
-                dev.id, apk.package_name, timeout=VERIFY_TIMEOUT)
+                dev.id, apk.package_name, timeout=timeout)
         except Exception as exc:  # noqa: BLE001 - 核对失败不改 SUCCESS
             log.debug("核对 %s 失败：%s", task.id, exc)
             return VerificationStatus.UNVERIFIED
@@ -277,7 +285,8 @@ class InstallEngine:
         并行查、每台超时 timeout 秒；只改 verification 标记，不改 status。
         """
         def _one(task: InstallTask) -> InstallTask:
-            task.verification = self._verify_one(task)
+            # P2-1：timeout 不再是死参，真传给 _verify_one。
+            task.verification = self._verify_one(task, timeout=timeout)
             return task
 
         with ThreadPoolExecutor(max_workers=min(16, max(1, len(tasks)))) as ex:
@@ -310,7 +319,20 @@ class InstallEngine:
         task.progress = 0.0
         task.verification = VerificationStatus.UNCHECKED
         task.attempts = 0
-        sem = threading.Semaphore(max(1, self.options.usb_concurrency))
+        # P2-2：① 按设备连接类型取并发（USB 用 usb_concurrency，
+        # 其余用 wifi_concurrency），不再恒用 usb_concurrency；
+        # ② 重置 cancel_requested，否则曾被单任务取消过的任务重装时会
+        # 立刻又被标 SKIPPED；③ 进 _run_one 前清 cancel_event——
+        # 上一批取消后事件仍置位时，直接调本函数也不应立刻判取消。
+        # （run() 开头也会 clear，这里是直接调用本函数时的兜底。）
+        task.cancel_requested = False
+        if self._canceller is not None:
+            self._canceller.drop(task.id)
+        self.cancel_event.clear()
+        per = (self.options.usb_concurrency
+               if task.device.connection_type == ConnectionType.USB
+               else self.options.wifi_concurrency)
+        sem = threading.Semaphore(max(1, per))
         self._run_one(task, sem)
         return task.status == InstallStatus.SUCCESS, task.message
 
@@ -330,6 +352,14 @@ class InstallEngine:
 
         def _device_worker(dev_tasks: list[InstallTask]) -> None:
             dev = dev_tasks[0].device
+            # P2-7：device 为 None 的任务绝不能让整批抛 AttributeError——
+            # 该组任务直接标 FAILED（人话原因），其余设备组继续跑。
+            if dev is None:
+                for t in dev_tasks:
+                    t.status = InstallStatus.FAILED
+                    t.message = "任务缺少设备信息，无法安装"
+                    self._finish_task(t)
+                return
             per = (self.options.usb_concurrency
                    if dev.connection_type == ConnectionType.USB
                    else self.options.wifi_concurrency)
@@ -384,6 +414,34 @@ class InstallEngine:
             with self._global_sem:
                 self._execute(task)
 
+    # -- M8 分包安装 ------------------------------------------------------
+    def _resolve_bundletool(self) -> str | None:
+        """本次运行的 bundletool 路径（显式配置优先，其次自动查找）。"""
+        if not hasattr(self, "_bundletool_cache"):
+            self._bundletool_cache = find_bundletool(
+                adb_path=self.adb_path,
+                explicit=self.options.bundletool_path)
+        return self._bundletool_cache
+
+    def _execute_split(self, task: InstallTask,
+                       task_cancel) -> tuple[bool, str, str]:
+        """分包任务：有 bundletool 就调 install-apks；没有就明确失败，
+        消息含下载链接，且不执行任何安装（绝不假装能装）。"""
+        apk = task.apk
+        bundletool = self._resolve_bundletool()
+        if bundletool is None:
+            msg = missing_bundletool_message(apk.file_name if apk else "")
+            self._emit_log(f"[{task.device.id}] 分包缺少 bundletool："
+                           f"{apk.path if apk else ''}")
+            return False, msg, ""
+        ok, message, raw = install_split_apks(
+            bundletool, apk.path, task.device.id, adb_path=self.adb_path,
+            cancel=task_cancel,
+            on_line=lambda line: self._emit_log(
+                f"[{task.device.id}] {line}"))
+        # 结果消息统一打“【分包】”标记，与普通安装在结果里一眼区分
+        return ok, f"【分包】{message}", raw
+
     def _execute(self, task: InstallTask) -> None:
         task.status = InstallStatus.RUNNING
         task.progress = None  # ADB 安装：不定态，不伪造百分比
@@ -399,7 +457,10 @@ class InstallEngine:
             self._finish_task(task)
             return
         try:
-            if self._executor is not None:
+            if task.apk is not None and task.apk.is_split:
+                # M8：分包不走 adb install，改走 bundletool（核心扩展点）
+                ok, message, raw = self._execute_split(task, task_cancel)
+            elif self._executor is not None:
                 ok, message, raw = self._executor(task, task_cancel)
             else:
                 ok, message, raw = install_apk(
@@ -462,6 +523,14 @@ class InstallEngine:
                 self.summary.skipped += 1
             elif task.status == InstallStatus.UNVERIFIED:
                 self.summary.unverified += 1
+            # M8：分包 memo 计数（同时已计入 success/failed；普通成功 =
+            # success - split_success）。BatchEngine 合并时透传 split_*
+            #（v4 已修，见 batch_engine.py 合并循环）。
+            if task.apk is not None and task.apk.is_split:
+                if task.status == InstallStatus.SUCCESS:
+                    self.summary.split_success += 1
+                elif task.status == InstallStatus.FAILED:
+                    self.summary.split_failed += 1
             if task.verification == VerificationStatus.VERIFIED:
                 self.summary.verified += 1
             elif task.verification == VerificationStatus.MISMATCH:

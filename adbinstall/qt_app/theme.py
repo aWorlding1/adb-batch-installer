@@ -10,6 +10,11 @@ from __future__ import annotations
 import os
 from PySide6.QtWidgets import QApplication, QWidget
 
+from ..core.system_theme import (
+    DARK, FOLLOW_SYSTEM, LIGHT, detect_system_theme as _core_detect,
+    effective_theme as _core_effective,
+)
+
 LIGHT = "light"
 DARK = "dark"
 
@@ -44,3 +49,40 @@ def set_ftp_mode(main_window: QWidget, ftp: bool) -> None:
     main_window.style().unpolish(main_window)
     main_window.style().polish(main_window)
     main_window.update()
+
+
+# ---------------------------------------------------------------------------
+# M10：跟随系统主题（核心检测在 core/system_theme.py，这里只补 Qt 调色板一路）
+# ---------------------------------------------------------------------------
+def detect_system_theme(app: QApplication | None = None) -> str | None:
+    """系统主题检测：先试 Qt 调色板（有 QApplication 时），再试核心检测
+    （Windows 注册表 / 环境变量 / macOS defaults）。
+
+    任何一路读不到都返回 None，不抛错；调用方（effective_theme）回落 light。
+    """
+    if app is not None:
+        try:
+            from PySide6.QtGui import QPalette
+            window_color = app.palette().color(QPalette.Window)
+            return DARK if window_color.lightness() < 128 else LIGHT
+        except Exception:  # noqa: BLE001 - 调色板读不到就走核心检测
+            pass
+    try:
+        return _core_detect()
+    except Exception:  # noqa: BLE001 - 检测绝不炸掉调用方
+        return None
+
+
+def effective_theme(theme_mode: str, app: QApplication | None = None) -> str:
+    """按设置项算出实际生效的主题（M10）。
+
+    - "follow_system"：Qt 调色板/系统检测读不到时回落 "light"；
+    - "light"/"dark"：手动模式直接返回；非法值回落 "light"。
+    """
+    mode = (theme_mode or "").strip().lower()
+    if mode == FOLLOW_SYSTEM:
+        detected = detect_system_theme(app)
+        return detected if detected in (LIGHT, DARK) else LIGHT
+    if mode in (LIGHT, DARK):
+        return mode
+    return LIGHT

@@ -28,8 +28,8 @@ from . import theme
 from .apk_list_view import ApkListPanel
 from .device_view import DevicePanel
 from .dialogs import (
-    FtpDeviceDialog, FtpFirstUseDialog, HistoryDialog, PresetApplyDialog,
-    RenameDialog, SettingsDialog, WifiDialog,
+    FtpDeviceDialog, FtpFirstUseDialog, GroupAssignDialog, HistoryDialog,
+    PresetApplyDialog, RenameDialog, SettingsDialog, WifiDialog,
 )
 from .error_translation import translate
 from .results_view import ResultsPanel
@@ -64,6 +64,9 @@ class _AdbCheckWorker(_BaseWorker):
 
 
 class MainWindow(QMainWindow):
+    # M9：插拔监听在后台线程回调，用排队信号回主线程刷新设备列表。
+    devices_changed = _Signal()
+
     def __init__(self) -> None:
         super().__init__()
         # P1-7：核心缺失即大声失败（main() 弹框说明缺哪个模块并退出）
@@ -114,6 +117,7 @@ class MainWindow(QMainWindow):
         self._last_summary_rich = False
         self._verify_worker = None
         self._verify_thread = None
+        self._device_watcher = None  # M9：adb track-devices 监听（默认关闭）
         self.bridge = CallbackBridge()
         self.bridge.task_event.connect(self._on_task_event)
         self.bridge.log_event.connect(self._on_log_event)
@@ -125,6 +129,8 @@ class MainWindow(QMainWindow):
         self._update_start_button()
         self._update_steps()
         self._check_adb_async()
+        self.devices_changed.connect(self._on_devices_changed)
+        self._sync_device_watcher()
         QTimer.singleShot(300, self._refresh_devices)
         QTimer.singleShot(600, self._check_corrupt_settings)
 
@@ -192,6 +198,10 @@ class MainWindow(QMainWindow):
         self.history_btn = QPushButton("安装历史")
         self.history_btn.clicked.connect(self._open_history)
         preset_l.addWidget(self.history_btn)
+        # S6：首页“重跑上次”——上次的设备+APK+选项原样恢复，缺失标灰/标红，确认后直接跑
+        self.rerun_last_btn = QPushButton("重跑上次")
+        self.rerun_last_btn.clicked.connect(self._on_rerun_last)
+        preset_l.addWidget(self.rerun_last_btn)
         self.preset_status = QLabel("")
         self.preset_status.setObjectName("hintLabel")
         preset_l.addWidget(self.preset_status)
@@ -292,6 +302,9 @@ class MainWindow(QMainWindow):
         self.device_panel.ftp_add_requested.connect(self._open_ftp_add)
         self.device_panel.guide_scan_requested.connect(self._guide_scan)
         self.device_panel.rename_device.connect(self._rename_device)
+        # v4 M4：卡片“分组”按钮 -> GroupAssignDialog
+        self.device_panel.assign_groups_requested.connect(
+            self._assign_device_groups)
         # P0-3：WiFi 设备卡片“断开”按钮 -> DeviceManager.disconnect -> 刷新列表
         self.device_panel.disconnect_requested.connect(self._on_disconnect_device)
         self.apk_panel.add_files_requested.connect(self._add_apk_files)
@@ -304,12 +317,15 @@ class MainWindow(QMainWindow):
         self.apk_panel.clear_skips_requested.connect(self._on_clear_skips)
         self.results_panel.uninstall_reinstall_requested.connect(
             self._on_uninstall_reinstall)
+        # P1-4：结果行右键“跳过这一项”；P2-13：失败行一键动作按钮
+        self.results_panel.skip_one_requested.connect(self._on_skip_task)
+        self.results_panel.action_requested.connect(self._on_failure_action)
 
         self._elapsed_timer = QTimer(self)
         self._elapsed_timer.setInterval(1000)
         self._elapsed_timer.timeout.connect(self._tick_progress)
 
-        theme.apply_theme(QApplication.instance(), str(core.settings.get("theme", "light")), self)
+        self._apply_effective_theme()
         theme.set_ftp_mode(self, self.mode == "ftp")
 
     def _build_mode_panel(self) -> QFrame:
@@ -365,13 +381,64 @@ class MainWindow(QMainWindow):
         return panel
 
     # ------------------------------------------------------------------ 主题/ADB
+    def _effective_theme(self) -> str:
+        """M10：跟随系统时读系统主题（读不到回落 light）；手动时用当前 theme。"""
+        mode = str(core.settings.get("theme_mode", "light") or "light").strip().lower()
+        if mode == "follow_system":
+            return theme.effective_theme("follow_system", QApplication.instance())
+        return str(core.settings.get("theme", "light"))
+
+    def _apply_effective_theme(self) -> None:
+        """M10：按当前 theme_mode 重新应用主题，并同步顶栏按钮文案。"""
+        eff = self._effective_theme()
+        theme.apply_theme(QApplication.instance(), eff, self)
+        self.theme_btn.setText("🌙 深色" if eff == "light" else "☀️ 浅色")
+
     def _toggle_theme(self) -> None:
         cur = str(core.settings.get("theme", "light"))
         nxt = "dark" if cur == "light" else "light"
+        # 手动切换即离开“跟随系统”模式，改回显式浅色/深色。
         core.settings.set("theme", nxt)
+        core.settings.set("theme_mode", nxt)
         core.settings.save()
         theme.apply_theme(QApplication.instance(), nxt, self)
         self.theme_btn.setText("🌙 深色" if nxt == "light" else "☀️ 浅色")
+
+    def _sync_device_watcher(self) -> None:
+        """M9：按设置启停 adb track-devices 监听（默认关闭）。
+
+        监听只发“设备集合变了”事件，不改 UI 状态；刷新走主线程的
+        _refresh_devices（不重置选中和备注）。
+        """
+        enabled = bool(core.settings.get("track_devices_enabled", False))
+        if enabled and self._device_watcher is None:
+            try:
+                from ..adb.locator import find_adb
+                from ..core.device_watcher import DeviceWatcher
+                adb_path = find_adb() or self.adb_path
+                if not adb_path:
+                    return
+                self._device_watcher = DeviceWatcher(
+                    adb_path,
+                    on_change=lambda _snap: self.devices_changed.emit(),
+                    on_error=lambda msg: self.results_panel.add_log_line(
+                        f"设备监听：{msg}"))
+                self._device_watcher.start()
+            except Exception as exc:  # noqa: BLE001 - 监听起不来不拦启动
+                self.results_panel.add_log_line(f"设备监听启动失败：{exc}")
+                self._device_watcher = None
+        elif not enabled and self._device_watcher is not None:
+            try:
+                self._device_watcher.stop()
+            except Exception:
+                pass
+            self._device_watcher = None
+
+    def _on_devices_changed(self) -> None:
+        """M9：插拔导致设备集合变化 → 刷新列表（安装进行中不刷新，等跑完）。"""
+        if self._closed or self.running:
+            return
+        self._refresh_devices()
 
     def _check_adb_async(self) -> None:
         worker = _AdbCheckWorker()
@@ -559,8 +626,15 @@ class MainWindow(QMainWindow):
     def _refresh_devices(self) -> None:
         if self.mode == "ftp":
             return
-        if self._refresh_thread is not None and self._refresh_thread.isRunning():
-            return
+        if self._refresh_thread is not None:
+            try:
+                if self._refresh_thread.isRunning():
+                    return
+            except RuntimeError:
+                # run_in_thread 在线程结束时 deleteLater 析构 QThread：
+                # 上一次刷新跑完后这里的引用已指向被删的 C++ 对象，
+                # 访问即抛 RuntimeError，应视为“已跑完”而不是报错。
+                self._refresh_thread = None
         self.device_panel.set_refreshing(True, 0, 1)
         worker = DeviceRefreshWorker()
         worker.progress.connect(
@@ -579,6 +653,11 @@ class MainWindow(QMainWindow):
             if d.id in old:
                 d.remark = core.device_remark(old[d.id]) or core.device_remark(d)
                 d.is_selected = getattr(old[d.id], "is_selected", True)
+                # v4 M4：刷新新建的 DeviceInfo 对象没有 groups，按 settings.json
+                # 的映射回填（与备注名同理，刷新不丢分组）。
+                d.groups = list(getattr(old[d.id], "groups", None) or [])
+        # 备注名兜底合并后，再按 settings 映射统一回填一次（新设备也进组）。
+        core.apply_device_groups(devices)
         self.device_panel.set_devices(devices)
         self._on_selection_changed()
 
@@ -679,6 +758,20 @@ class MainWindow(QMainWindow):
                 if d.id == key:
                     d.remark = name
             self.device_panel.set_devices(self.device_panel.devices)
+
+    def _assign_device_groups(self, key: str, current: list) -> None:
+        """v4 M4：卡片“分组”按钮 -> 勾选分组 -> 写回 settings.json 并刷新设备区。"""
+        dev = next((d for d in self.device_panel.devices if d.id == key), None)
+        if dev is None:
+            return
+        dlg = GroupAssignDialog(
+            self, core.device_display_name(dev),
+            all_groups=core.list_device_groups(), current=list(current))
+        if not dlg.exec():
+            return
+        core.set_device_groups(key, dlg.groups(),
+                               devices=self.device_panel.devices)
+        self.device_panel.set_devices(self.device_panel.devices)
 
     # ------------------------------------------------------------------ APK 添加
     def _add_apk_files(self) -> None:
@@ -806,7 +899,8 @@ class MainWindow(QMainWindow):
             self._scan_worker.cancel()
 
     def _open_ftp_add(self) -> None:
-        dlg = FtpDeviceDialog(self)
+        dlg = FtpDeviceDialog(
+            self, apk_names=[a.display_name for a in self.apk_panel.selected_apks()])
         dlg.accepted_endpoint.connect(self._add_ftp_endpoint)
         dlg.exec()
 
@@ -857,6 +951,15 @@ class MainWindow(QMainWindow):
         problems += core.precheck(devices, apks, self._run_options())
         return problems
 
+    def _storage_problems(self, devices, apks) -> list[str]:
+        """P1-5：开始安装前调一次核心 storage_precheck（并行、超时 5 秒/台，
+        查不到放行）。返回问题列表（为空即放行）。"""
+        try:
+            return core.storage_precheck_parallel(devices, apks, timeout=5.0)
+        except Exception as exc:  # noqa: BLE001 - 预检本身失败不拦安装
+            self.results_panel.add_log_line(f"存储预检失败（已放行）：{exc}")
+            return []
+
     def _run_endpoints(self) -> dict:
         """本次 FTP 运行的端点表：已保存配置 + 面板当前设备（密码只进内存，不保存）。"""
         eps = core.load_ftp_endpoints()
@@ -875,6 +978,20 @@ class MainWindow(QMainWindow):
         for a in apks:
             a.is_selected = True
         problems = self._preflight(devices, apks)
+        # P1-5：存储空间预检（并行、每台 5 秒超时、查不到放行）。
+        # 方案：弹确认（不预先标红删任务）——超了也允许用户坚持继续。
+        if not problems and self.mode in ("adb", "mixed"):
+            storage_problems = self._storage_problems(devices, apks)
+            if storage_problems:
+                text = "\n".join(storage_problems)
+                if QMessageBox.question(
+                        self, "存储空间可能不足",
+                        f"{text}\n\n现在开始安装可能会装到一半失败。仍要继续吗？",
+                        QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+                    self.start_reason.setText("；".join(storage_problems))
+                    self.results_panel.set_summary(
+                        "已取消开始：" + "；".join(storage_problems), failed=True)
+                    return
         # FTP：需要账号密码且没保存过的，传包前只问一次密码（行内问，不进表单）
         self._ftp_passwords = {}
         if self.mode in ("ftp", "mixed") and not problems:
@@ -1033,8 +1150,9 @@ class MainWindow(QMainWindow):
             sent = core.format_size(ev.get("bytes_sent", 0))
             total = core.format_size(ev.get("bytes_total", 0))
             row["progress_text"] = f"传输中… {pct}% · {sent} / {total}"
-        if status in ("SUCCESS", "FAILED", "SKIPPED", "PUSHED") and prev not in (
-                "SUCCESS", "FAILED", "SKIPPED", "PUSHED"):
+        if status in ("SUCCESS", "FAILED", "SKIPPED", "PUSHED", "UNVERIFIED") \
+                and prev not in (
+                "SUCCESS", "FAILED", "SKIPPED", "PUSHED", "UNVERIFIED"):
             self._completed += 1
             # 耗时从任务对象读（TaskEvent 本身不带 duration）
             task = next((t for t in self._run_tasks if t.id == tid), None)
@@ -1072,7 +1190,8 @@ class MainWindow(QMainWindow):
             did = row.get("device_id", "")
             done, total = totals.get(did, [0, 0])
             total += 1
-            if row.get("status") in ("SUCCESS", "FAILED", "SKIPPED", "PUSHED"):
+            if row.get("status") in ("SUCCESS", "FAILED", "SKIPPED", "PUSHED",
+                                     "UNVERIFIED"):
                 done += 1
             totals[did] = [done, total]
         for did, (done, total) in totals.items():
@@ -1126,9 +1245,15 @@ class MainWindow(QMainWindow):
         ok = sum(1 for r in self._task_rows.values() if r["status"] == "SUCCESS")
         pushed = sum(1 for r in self._task_rows.values() if r["status"] == "PUSHED")
         failed = sum(1 for r in self._task_rows.values() if r["status"] == "FAILED")
+        # P1-6：UNVERIFIED（传完无法校验）计入失败，不再“总数对不上”
+        unverified = sum(1 for r in self._task_rows.values()
+                         if r["status"] == "UNVERIFIED")
+        failed += unverified
         skipped = sum(1 for r in self._task_rows.values() if r["status"] == "SKIPPED")
         elapsed = core.format_duration(time.time() - self._started_at)
         n_devices = len({r.get("device_id", "") for r in self._task_rows.values()})
+        unverified_note = (f" 其中 {unverified} 个未校验（服务端不支持 SIZE，"
+                           "传完无法确认）" if unverified else "")
         rich = False
         if self.mode == "mixed":
             # M3：汇总 SUCCESS 和 PUSHED 分开计、颜色区分（蓝/琥珀）
@@ -1136,7 +1261,7 @@ class MainWindow(QMainWindow):
                     f"<b style='color:#B45309'>{pushed} 已送达</b> · "
                     f"{failed} 失败"
                     + (f" · {skipped} 已跳过" if skipped else "")
-                    + f"，用时 {elapsed}。")
+                    + f"，用时 {elapsed}。" + unverified_note)
             if cancelled:
                 text = f"已取消：已完成 {ok + pushed + failed} 个，跳过 {skipped} 个。" + text
             rich = True
@@ -1144,7 +1269,8 @@ class MainWindow(QMainWindow):
             text = (f"已送达 {pushed} 个文件到 {n_devices} 台设备。"
                     f"请在设备上打开 MT 管理器安装。（用时 {elapsed}）"
                     + (f" 推送失败 {failed} 个。" if failed else "")
-                    + (f" 已跳过 {skipped} 个。" if skipped else ""))
+                    + (f" 已跳过 {skipped} 个。" if skipped else "")
+                    + (unverified_note + "。" if unverified else ""))
         else:
             if failed == 0 and skipped == 0:
                 text = f"全部完成：{self._total} 次安装全部成功，用时 {elapsed}。"
@@ -1152,7 +1278,8 @@ class MainWindow(QMainWindow):
                 text = (f"完成：{ok} 成功 · {failed} 失败"
                         + (f" · {skipped} 已跳过" if skipped else "")
                         + f"，用时 {elapsed}。"
-                        + (" 失败的可以点‘仅重试失败项’。" if failed else ""))
+                        + (" 失败的可以点‘仅重试失败项’。" if failed else "")
+                        + (unverified_note + "。" if unverified else ""))
                 if cancelled:
                     text = f"已取消：已完成 {ok + failed} 个，跳过 {skipped} 个。" + text
         self._last_summary_text = text
@@ -1171,7 +1298,9 @@ class MainWindow(QMainWindow):
         try:
             ok = sum(1 for r in self._task_rows.values() if r["status"] == "SUCCESS")
             pushed = sum(1 for r in self._task_rows.values() if r["status"] == "PUSHED")
-            failed = sum(1 for r in self._task_rows.values() if r["status"] == "FAILED")
+            # P1-6：UNVERIFIED 计入失败（与汇总视图口径一致）
+            failed = sum(1 for r in self._task_rows.values()
+                         if r["status"] in ("FAILED", "UNVERIFIED"))
             skipped = sum(1 for r in self._task_rows.values() if r["status"] == "SKIPPED")
 
             def _ver_count(want: str) -> int:
@@ -1372,7 +1501,8 @@ class MainWindow(QMainWindow):
         # P1-9：Qt 导出改调核心 core/export.py；TXT 详细日志补远程路径与 adb 原文
         default = f"adb-install-{time.strftime('%Y%m%d_%H%M%S')}.csv"
         path, _ = QFileDialog.getSaveFileName(
-            self, "导出日志", default, "CSV 文件 (*.csv);;文本文件 (*.txt)")
+            self, "导出日志", default,
+            "CSV 文件 (*.csv);;HTML 报告 (*.html);;文本文件 (*.txt)")
         if not path:
             return
         try:
@@ -1385,7 +1515,10 @@ class MainWindow(QMainWindow):
                                  "请在 MT 管理器里手动安装")
                 if row.get("raw"):
                     t.raw_output = row["raw"]
-            if path.lower().endswith(".txt"):
+            if path.lower().endswith(".html"):
+                # M6：HTML 汇总报告（单文件、内联样式，每台设备一行）。
+                core.export_results_html(self._run_tasks, path)
+            elif path.lower().endswith(".txt"):
                 core.export_results_log(self._run_tasks, path)
             else:
                 core.export_results_csv(self._run_tasks, path)
@@ -1503,7 +1636,9 @@ class MainWindow(QMainWindow):
              "options": preset.get("options", {})},
             self.device_panel.devices, self.apk_panel.all_apks())
         found_devices = [core.device_display_name(d) for d in res["devices"]]
-        missing_devices = [(d.remark or d.device_id)
+        # v4 M4：分组条目缺失时显示分组名，而不是空白。
+        missing_devices = [(f"分组“{d.group}”" if getattr(d, "group", "")
+                            else (d.remark or d.device_id))
                            for d in res["missing_devices"]]
         found_apks: list[str] = []
         missing_apks: list[str] = []
@@ -1568,8 +1703,10 @@ class MainWindow(QMainWindow):
         dlg.rerun_requested.connect(self._rerun_history)
         dlg.exec()
 
-    def _rerun_history(self, rec: dict) -> None:
-        """M5：重跑这批。按设备 id / APK 包名+版本码匹配，缺失的列出来，不静默跳过。"""
+    def _rerun_history(self, rec: dict, auto_start: bool = False) -> None:
+        """M5：重跑这批。按设备 id / APK 包名+版本码匹配，缺失的列出来，不静默跳过。
+        auto_start=True（S6“重跑上次”确认后）：有缺失项也只跑能找到的部分，
+        不再弹缺失提示框（确认弹窗里已经列过缺失项）。"""
         mode = str(rec.get("mode", "adb")).lower()
         if mode not in ("adb", "ftp", "mixed"):
             mode = "adb"
@@ -1639,11 +1776,155 @@ class MainWindow(QMainWindow):
             self.apk_panel.add_paths(apk_paths)
         self._on_selection_changed()
         if missing:
+            if auto_start:
+                self.results_panel.set_summary(
+                    "重跑：以下内容找不到了，已跳过，只跑能找到的部分："
+                    + "；".join(missing))
+            else:
+                QMessageBox.information(
+                    self, "重跑这批（有缺失项）",
+                    "以下内容找不到了，已跳过，只跑能找到的部分：\n" + "\n".join(missing))
+                return
+        self._on_start_clicked()
+
+    def _on_rerun_last(self) -> None:
+        """S6：首页“重跑上次”——读最新一条历史记录，设备+APK+选项原样恢复；
+        设备不在了 / APK 文件挪走了在确认弹窗里标红列出（复用
+        PresetApplyDialog：缺失项红色、不静默跳过），确认后直接跑。"""
+        rec = core.latest_history()
+        if rec is None:
+            QMessageBox.information(self, "重跑上次", "还没有安装历史，先跑一批再回来。")
+            return
+        tasks = rec.get("tasks", []) or []
+        adb_ids = {d.id for d in self.device_panel.devices}
+        ftp_keys = {d["key"] for d in self.device_panel.ftp_devices}
+        saved_eps = {}
+        try:
+            saved_eps = core.load_ftp_endpoints()
+        except Exception:
+            pass
+        found_devices, missing_devices = [], []
+        seen_dev: set[str] = set()
+        for t in tasks:
+            did = t.get("device_id", "")
+            if not did or did in seen_dev:
+                continue
+            seen_dev.add(did)
+            label = t.get("device_name") or did
+            if t.get("mode") == "FTP":
+                (found_devices if did in ftp_keys or did in saved_eps
+                 else missing_devices).append(label)
+            else:
+                (found_devices if did in adb_ids
+                 else missing_devices).append(label)
+        found_apks, missing_apks = [], []
+        seen_apk: set[str] = set()
+        for t in tasks:
+            p = t.get("apk_path", "")
+            label = f"{t.get('package') or p} {t.get('version_name') or ''}".strip()
+            if label in seen_apk:
+                continue
+            seen_apk.add(label)
+            if p and Path(p).is_file():
+                found_apks.append(label)
+            elif next((info for info in self.apk_panel.all_apks()
+                       if info.package_name == t.get("package")
+                       and info.version_code == t.get("version_code")), None):
+                found_apks.append(label)
+            else:
+                missing_apks.append(label)
+        dlg = PresetApplyDialog(self, "上次运行", found_devices, missing_devices,
+                                found_apks, missing_apks)
+        dlg.setWindowTitle("重跑上次运行")
+        if not dlg.exec():
+            return
+        self._rerun_history(rec, auto_start=True)
+
+    # -- P1-4：单任务取消（结果行右键“跳过这一项”）------------------------
+    def _on_skip_task(self, task_id: str) -> None:
+        """在跑的调引擎 cancel_task（杀进程后引擎发 SKIPPED 事件），
+        排队的直接标 SKIPPED；行状态立即更新，引擎事件到达时不再重复计数。"""
+        row = self._task_rows.get(task_id)
+        if row is None or row.get("status") not in ("PENDING", "RUNNING"):
+            return
+        ok = False
+        runner = self._install_runner
+        if runner is not None and self.running:
+            try:
+                ok = bool(runner.cancel_task(task_id))
+            except Exception:
+                ok = False
+        if not ok and runner is None:
+            # 未在跑：没有引擎可取消，但行还在等待队列里，直接标跳过
+            ok = True
+        if not ok:
+            self.results_panel.add_log_line(f"跳过 {task_id} 失败：引擎里没有这个任务")
+            return
+        prev = row.get("status")
+        row["status"] = "SKIPPED"
+        row["message"] = "已跳过（手动跳过这一项）"
+        self.results_panel.update_task(
+            task_id, **{k: v for k, v in row.items() if k != "task_id"})
+        if self.running and prev not in ("SUCCESS", "FAILED", "SKIPPED",
+                                         "PUSHED", "UNVERIFIED"):
+            self._completed += 1
+            self.total_bar.setValue(self._completed)
+        self._update_device_progress()
+        self._tick_progress()
+
+    # -- P2-13：失败行一键动作 ---------------------------------------------
+    def _on_failure_action(self, task_id: str, action: str) -> None:
+        """按 errors.py 的 action 执行：改选项后重跑 / 卸载重装 / 转 FTP 等。
+        危险动作（卸载重装）仍走原有的二次确认；其余只是改选项+重试。"""
+        if action == "retry_downgrade":
+            core.settings.set("allow_downgrade", True)
+            core.settings.save()
+            self.results_panel.add_log_line("已勾选“允许降级”，正在重跑这一行…")
+            self._on_retry_one(task_id)
+        elif action == "retry_replace":
+            core.settings.set("install_replace", True)
+            core.settings.save()
+            self.results_panel.add_log_line("已勾选“覆盖安装”，正在重跑这一行…")
+            self._on_retry_one(task_id)
+        elif action == "retry_test_only":
+            core.settings.set("allow_test_packages", True)
+            core.settings.save()
+            self.results_panel.add_log_line("已勾选“允许安装测试包”，正在重跑这一行…")
+            self._on_retry_one(task_id)
+        elif action == "uninstall_reinstall":
+            self._on_uninstall_reinstall(task_id)
+        elif action == "switch_ftp":
+            self._on_switch_to_ftp(task_id)
+        elif action == "free_space":
+            task = next((t for t in self._run_tasks if t.id == task_id), None)
+            free = None
+            if task is not None and task.device is not None:
+                free = core.get_free_space(task.device.id)
+            if free is not None:
+                QMessageBox.information(
+                    self, "剩余空间",
+                    f"设备剩余空间：{core.format_size(free)}。\n"
+                    "请到设备上清理存储空间（删不用的应用/视频/缓存）后再重试。")
+            else:
+                QMessageBox.information(
+                    self, "剩余空间",
+                    "查不到设备剩余空间（设备可能已断开）。\n"
+                    "请到设备上清理存储空间后再重试。")
+        elif action == "reconnect":
+            self.results_panel.add_log_line("正在重新连接设备…")
+            self._refresh_devices()
+        elif action == "authorize":
             QMessageBox.information(
-                self, "重跑这批（有缺失项）",
-                "以下内容找不到了，已跳过，只跑能找到的部分：\n" + "\n".join(missing))
-        else:
-            self._on_start_clicked()
+                self, "去手机上点允许",
+                "请在手机弹窗上点“允许 USB 调试”（或在设置里开启“USB 安装”权限），"
+                "然后点“刷新设备”再重试。")
+        elif action == "replace_apk":
+            QMessageBox.information(
+                self, "换一个安装包",
+                "这个 APK 文件损坏 / 架构 / 系统版本不匹配，请换一个安装包后重新添加。")
+            self._add_apk_files()
+        elif action == "retry":
+            self._on_retry_one(task_id)
 
     # -- M4：设备上已装版本对比 -------------------------------------------
     def _schedule_installed_fetch(self) -> None:
@@ -1734,7 +2015,14 @@ class MainWindow(QMainWindow):
     def _open_settings(self) -> None:
         dlg = SettingsDialog(self)
         if dlg.exec():
+            # v4 M4：设置弹窗里改了分组（增删改名）后，设备映射可能已变，
+            # 重新回填并刷新设备区（改名/删组即时生效）。
+            core.apply_device_groups(self.device_panel.devices)
+            self.device_panel.set_devices(self.device_panel.devices)
             self._update_start_button()
+            # v4 M9/M10：主题模式与插拔监听可能改了，立即生效。
+            self._apply_effective_theme()
+            self._sync_device_watcher()
 
     def _show_undo(self, message: str, payload) -> None:
         self._undo_payload = payload
@@ -1835,6 +2123,13 @@ class MainWindow(QMainWindow):
             self.drop_overlay.setGeometry(self.rect().adjusted(10, 10, -10, -10))
 
     def closeEvent(self, event) -> None:
+        # M9：先停插拔监听（后台线程），再走原有关闭流程。
+        if self._device_watcher is not None:
+            try:
+                self._device_watcher.stop()
+            except Exception:
+                pass
+            self._device_watcher = None
         # 先停掉防抖定时器：窗口只是隐藏未析构，定时器稍后触发会再起 worker
         # 线程，进程退出时线程还在跑就会 "QThread: Destroyed while running"。
         if self._installed_fetch_timer is not None:

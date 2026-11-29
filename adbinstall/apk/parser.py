@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import zipfile
+from io import BytesIO
 from pathlib import Path
 
 from ..errors import ApkParseError
@@ -17,6 +18,8 @@ from ..logging_setup import get_logger
 from ..models import ApkInfo, ParseStatus
 from .axml import ANDROID_NS, AxmlError, parse_axml
 from .resources import load_resources
+from .signature import signature_sha256_from_zip
+from .splits import detect_split, read_base_apk_bytes
 
 log = get_logger(__name__)
 
@@ -94,6 +97,29 @@ def _parse_tier1(apk: ApkInfo, zf: zipfile.ZipFile) -> None:
             coerced = _coerce_int(v)
             if coerced is not None:
                 setattr(apk, attr, coerced)
+    # M7：权限列表（uses-permission / uses-permission-sdk-23 / -sdk-m，
+    # 去重保序；详情只展示前 10）
+    perms: list[str] = []
+    for e in elements:
+        if e.name in ("uses-permission", "uses-permission-sdk-23",
+                      "uses-permission-sdk-m"):
+            name = e.get("name", ANDROID_NS)
+            if isinstance(name, str) and name and name not in perms:
+                perms.append(name)
+    apk.permissions = perms
+    # M7：架构（lib/<abi>/ 目录推断；无 native 库为空列表）
+    abis: list[str] = []
+    try:
+        for name in zf.namelist():
+            if name.startswith("lib/"):
+                parts = name.split("/")
+                if len(parts) >= 3 and parts[1] and parts[1] not in abis:
+                    abis.append(parts[1])
+    except Exception:  # noqa: BLE001 - 目录读失败不影响已解析字段
+        pass
+    apk.abis = abis
+    # M7：签名 SHA-256（META-INF 证书；失败为 None，详情写“签名未知”）
+    apk.signature_sha256 = signature_sha256_from_zip(zf)
     resources = None
     try:
         resources = load_resources(zf.read("resources.arsc"))
@@ -158,6 +184,28 @@ def parse_apk(path: str | Path) -> ApkInfo:
     if not p.is_file():
         apk.parse_status = ParseStatus.FAILED
         apk.parse_error = "文件不存在"
+        return apk
+    # M8：先检测分包。分包的元数据读内层 base APK；外层没有 Manifest。
+    split = detect_split(p)
+    if split.is_split:
+        apk.is_split = True
+        apk.split_kind = split.kind
+        apk.split_apks = split.split_apks
+        base_bytes = read_base_apk_bytes(p, split)
+        if base_bytes is not None:
+            try:
+                with zipfile.ZipFile(BytesIO(base_bytes)) as inner_zf:
+                    _parse_tier1(apk, inner_zf)
+            except (AxmlError, ApkParseError, zipfile.BadZipFile, OSError) as exc:
+                apk.parse_error = f"分包内层 APK 解析失败：{exc}"
+                log.debug("分包 %s 内层解析失败：%s", p.name, exc)
+        if apk.package_name:
+            apk.parse_status = (ParseStatus.OK if apk.version_name is not None
+                                else ParseStatus.PARTIAL)
+        else:
+            if not apk.parse_error:
+                apk.parse_error = f"分包（{split.reason}），内层 APK 无包名"
+            apk.parse_status = ParseStatus.PARTIAL
         return apk
     # Tier 1
     try:
