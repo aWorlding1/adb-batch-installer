@@ -10,12 +10,14 @@
 - 默认关闭：是否启用由配置项 track_devices_enabled 控制，UI 开关另接。
 
 track-devices 的输出语义：adb 在设备集合每次变化时重发完整列表，
-所以同一“批”（两次输出之间隔 > 去抖间隔才算新一批）内的行构成一份
+所以同一“批”（两次输出之间隔 > 批间隔才算新一批）内的行构成一份
 完整快照——新一批到达时先清空旧集合再应用本批的行；单批内多行到达
-间隔很短时按同一批累积。这一假设写在 _BURST 逻辑里，见 _on_line。
+间隔很短时按同一批累积。批间隔取 2× 去抖间隔（v5 P2-14：留余量，
+批内行因调度间隔超过去抖间隔时不再误判为新一批而丢设备）。
 """
 from __future__ import annotations
 
+import os
 import subprocess
 import threading
 import time
@@ -26,20 +28,26 @@ log = get_logger(__name__)
 
 DEFAULT_DEBOUNCE_SECONDS = 0.5
 DEFAULT_MAX_RESTARTS = 3
+# v5 P2-14：批间隔 = 2× 去抖间隔（默认 1.0 秒）。
 
 
 def parse_track_line(line: str) -> tuple[str, str] | None:
     """解析 track-devices 的一行：`序列号<TAB>状态` -> (id, state)。
 
-    状态归一化为 device/offline/unauthorized/unknown；空行、标题行、
-    只有序列号没有状态的行返回 None。
+    状态归一化为 device/offline/unauthorized/no permissions/unknown；
+    空行、标题行、只有序列号没有状态的行返回 None。
+    v5 P2-16："no permissions"（两词状态）不再被误判为 unknown，
+    原样返回，供调用方定位“无权限”问题。
     """
     parts = (line or "").strip().split()
     if len(parts) < 2:
         return None
     if parts[0] == "List" and parts[1] == "of":
         return None  # `adb devices` 的标题行（track-devices 本身不输出，防御性跳过）
-    dev_id, state = parts[0], parts[1].lower()
+    dev_id = parts[0]
+    if len(parts) >= 3 and parts[1].lower() == "no" and parts[2].lower() == "permissions":
+        return dev_id, "no permissions"
+    state = parts[1].lower()
     if state not in ("device", "offline", "unauthorized"):
         state = "unknown"
     return dev_id, state
@@ -69,6 +77,7 @@ class DeviceWatcher:
         self._last_line_at: float = 0.0
         self._timer: threading.Timer | None = None
         self._restarts = 0
+        self._proc = None  # v5 P1-3：当前监听子进程，stop() 用它唤醒 readline
 
     # -- 生命周期 ---------------------------------------------------------
     @property
@@ -84,8 +93,14 @@ class DeviceWatcher:
             return dict(self._current)
 
     def start(self) -> None:
-        if self.is_running:
-            return
+        # v5 P1-3：start() 前确认旧线程已死——旧线程若还活着（上次 stop()
+        # 没能停掉），绝不直接 clear _stop 建新线程，否则旧线程被“复活”
+        # 成幽灵监听（两路监听同时发事件）。
+        if self._thread is not None and self._thread.is_alive():
+            self.stop()
+            if self._thread is not None and self._thread.is_alive():
+                log.error("设备插拔监听旧线程停不掉，拒绝启动新监听（避免幽灵监听）")
+                return
         self._stop.clear()
         self._restarts = 0
         self._thread = threading.Thread(target=self._watch_loop,
@@ -93,21 +108,45 @@ class DeviceWatcher:
         self._thread.start()
 
     def stop(self, timeout: float = 5.0) -> None:
+        # v5 P1-3：stop() 必须真停掉阻塞在 readline() 上的线程——先杀子进程
+        # （或关掉 proc.stdout 唤醒 readline），再 join；只置 _stop 事件
+        # 唤不醒阻塞的读行，旧线程与 adb 子进程会双双残留。
         self._stop.set()
         self._cancel_timer()
+        proc = self._proc
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:  # noqa: BLE001
+                pass
+            stdout = getattr(proc, "stdout", None)
+            if stdout is not None:
+                try:
+                    stdout.close()
+                except Exception:  # noqa: BLE001
+                    pass
         th = self._thread
         if th is not None and th.is_alive():
             th.join(timeout=timeout)
+            if th.is_alive():
+                log.error("设备插拔监听线程 %s 秒内未停（adb 子进程已 terminate，"
+                          "线程随进程退出收尾）", timeout)
+                # 线程引用保留：start() 靠它发现旧线程还活着，拒绝新建，
+                # 避免 clear _stop 后旧线程被“复活”成幽灵监听。
+                return
         self._thread = None
+        self._proc = None
 
     # -- 内部 -------------------------------------------------------------
     def _spawn(self):
         if self._process_factory is not None:
             return self._process_factory(self.adb_path)
+        # P2-9：Windows 下不弹控制台窗口（与 adb/process.py 同款）。
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         return subprocess.Popen(
             [self.adb_path, "track-devices"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, bufsize=1)
+            text=True, bufsize=1, creationflags=creationflags)
 
     def _report_error(self, message: str) -> None:
         log.error("设备插拔监听：%s", message)
@@ -125,11 +164,14 @@ class DeviceWatcher:
             except Exception as exc:  # noqa: BLE001 - adb 找不到即明确报错
                 self._report_error(f"无法启动 adb track-devices：{exc}")
                 return
+            self._proc = proc  # v5 P1-3：登记当前进程，供 stop() 唤醒读行
             try:
                 self._read_lines(proc)
             except Exception as exc:  # noqa: BLE001 - 读流异常按进程退出处理
                 log.debug("设备插拔监听读流异常：%s", exc)
             finally:
+                if self._proc is proc:
+                    self._proc = None
                 try:
                     proc.terminate()
                 except Exception:  # noqa: BLE001
@@ -171,10 +213,15 @@ class DeviceWatcher:
 
     def _on_line(self, dev_id: str, state: str) -> None:
         now = time.monotonic()
+        # v5 P2-14：批间隔取 2× 去抖间隔再判定新一批（默认 1.0 秒）。
+        # 批内行因调度间隔超过去抖间隔（0.5 秒）时，不再误判为新一批
+        # 而先清空已累积的本批行（丢设备）；真正的新一批（adb 重发完整
+        # 列表）与上一行间隔通常远大于 1 秒。
+        batch_gap = max(2.0 * self.debounce_seconds, self.debounce_seconds)
         with self._lock:
-            # 新一批完整列表到达（距上一行超过去抖间隔）：先清空旧集合，
+            # 新一批完整列表到达（距上一行超过批间隔）：先清空旧集合，
             # 再应用本批的行；同批内的行间隔短，按同一批累积。
-            if self._last_line_at and now - self._last_line_at > self.debounce_seconds:
+            if self._last_line_at and now - self._last_line_at > batch_gap:
                 self._current = {}
             self._last_line_at = now
             self._current[dev_id] = state
@@ -197,7 +244,11 @@ class DeviceWatcher:
     def _emit(self) -> None:
         snap = self.snapshot()
         with self._lock:
-            self._timer = None
+            # v5 P2-15：只清掉“就是当前这个 timer 线程”的引用；若快照后、
+            # 新行到达前已建了新 timer，旧引用绝不能覆盖丢掉新 timer，
+            # 否则 stop() 的 _cancel_timer 取消不到它。
+            if self._timer is threading.current_thread():
+                self._timer = None
             if snap == self._last_emitted:
                 return
             self._last_emitted = dict(snap)

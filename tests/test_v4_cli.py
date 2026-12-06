@@ -178,15 +178,16 @@ def test_exit_2_no_runnable_tasks_apk_file_missing(store, hist, sdir):
     assert "文件不存在" in text
 
 
-def test_exit_1_missing_device_logged_but_others_run(store, hist, sdir):
-    # 预设两台设备，一台缺失：另一台照常跑，缺失记日志，退出码 1（不完整）
+def test_exit_2_missing_device_logged_but_others_run(store, hist, sdir):
+    # v5 P2-10：预设两台设备，一台缺失：另一台照常跑，缺失记日志，
+    # 退出码 2（设计表：2 = 预设或设备缺失）。
     store.put(_preset(sdir, devices=(("emulator-5554", ""),
                                      ("MISSING-001", ""))))
     engine = FakeEngine()
     code, _ = _run(store, "门店标配",
                    devices=[_dev("emulator-5554")], hist=hist,
                    log_path=sdir / "run.log", engine=engine)
-    assert code == 1
+    assert code == 2
     text = (sdir / "run.log").read_text(encoding="utf-8")
     assert "缺失设备：MISSING-001" in text
     assert len(engine.tasks) == 1

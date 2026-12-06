@@ -1,7 +1,7 @@
-"""APK 详情 8 项（M7）：Qt 详情弹窗与 Tk 只读文本共用同一份数据。
+"""APK 详情 10 项（M7 + v6 S10）：Qt 详情弹窗与 Tk 只读文本共用同一份数据。
 
-8 项：包名、版本、版本码、最低/目标 SDK、大小、签名 SHA-256、
-权限列表（前 10，超出写“等 N 个”）、架构。
+10 项：包名、版本、版本码、最低/目标 SDK、大小、签名 SHA-256、
+文件 SHA-256、渠道、权限列表（前 10，超出写“等 N 个”）、架构。
 纯核心逻辑，不 import Qt/Tk。
 """
 from __future__ import annotations
@@ -43,7 +43,7 @@ def sdk_text(apk: ApkInfo) -> str:
 
 
 def detail_rows(apk: ApkInfo) -> list[tuple[str, str]]:
-    """详情 8 项（标签，值）。顺序固定，Qt 与 Tk 共用。"""
+    """详情 10 项（标签，值）。顺序固定，Qt 与 Tk 共用。"""
     rows = [
         ("包名", apk.package_name or "未知"),
         ("版本", apk.version_name or "未知"),
@@ -52,6 +52,10 @@ def detail_rows(apk: ApkInfo) -> list[tuple[str, str]]:
         ("最低/目标 SDK", sdk_text(apk)),
         ("大小", f"{format_size(apk.file_size)}（{apk.file_size} 字节）"),
         ("签名 SHA-256", apk.signature_sha256 or UNKNOWN_SIGNATURE),
+        # v6 S10：文件 SHA-256 与渠道（解析失败时 SHA-256 为"未知"，
+        # 渠道为 "未知渠道"，不猜）。
+        ("文件 SHA-256", apk.sha256 or "未知"),
+        ("渠道", apk.channel or "未知渠道"),
         ("权限", permission_text(apk)),
         ("架构", abi_text(apk)),
     ]

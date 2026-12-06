@@ -55,6 +55,9 @@ def build_run_record(summary: RunSummary, tasks: list[InstallTask],
                              if isinstance(t.verification, VerificationStatus)
                              else str(t.verification)),
             "installed_version": t.installed_version_name,
+            # v6 G-7（新 P2-23）：结构化记尝试次数——历史 JSON 里直接看得出
+            # “这次成功是重跑来的”，不用从 message 文本里抠。
+            "attempts": int(getattr(t, "attempts", 0) or 0),
             "duration": round(t.duration, 2),
             "message": t.message,
         })
@@ -149,8 +152,20 @@ class HistoryStore:
         return before - len(self._runs)
 
     def list_runs(self, limit: int | None = None) -> list[dict]:
-        """按时间倒序返回记录（最新的在前）。"""
-        runs = sorted(self._runs, key=lambda r: r.get("started_at", 0), reverse=True)
+        """按时间倒序返回记录（最新的在前）。
+
+        v5 P2-24：排序键同样做 float() 容错——一条 ended_at 合法、
+        started_at 为字符串的脏记录能活过 prune，旧的 sorted(key=started_at)
+        会在 str 与 float 混排时抛 TypeError，历史页/重跑/CLI 全崩。
+        脏时间戳按 0 计（排最后），不丢整批历史。
+        """
+        def _ts(r: dict) -> float:
+            try:
+                return float(r.get("started_at", 0) or 0)
+            except (TypeError, ValueError):
+                return 0.0
+
+        runs = sorted(self._runs, key=_ts, reverse=True)
         return runs[:limit] if limit is not None else runs
 
     def recent(self) -> dict | None:

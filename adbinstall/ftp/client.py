@@ -120,10 +120,16 @@ class FtpConnection:
             return None
 
     def supports_rest(self, offset: int = 1) -> bool:
-        """P2-12：用 REST <n>（n>0）探测；有的服务端拒绝 REST 0 但支持 REST <n>。"""
+        """P2-12：用 REST <n>（n>0）探测；有的服务端拒绝 REST 0 但支持 REST <n>。
+
+        v6 S1 修正：标准服务端对 REST 回 350（“已接受断点”），不是 2xx；
+        旧实现用 voidcmd（只认 2xx）会把所有标准服务端都判成“不支持
+        REST”，续传路径成了死代码（v3 的续传测试也是因此空心通过：
+        实际走的是删 .part 从头传）。改用 sendcmd，350 或 2xx 都算支持。
+        """
         try:
-            self.ftp.voidcmd(f"REST {max(1, int(offset))}")  # type: ignore[union-attr]
-            return True
+            resp = self.ftp.sendcmd(f"REST {max(1, int(offset))}")  # type: ignore[union-attr]
+            return resp.startswith("350") or resp[:1] == "2"
         except Exception:  # noqa: BLE001
             return False
 
@@ -133,12 +139,15 @@ class FtpConnection:
                cancel_event: threading.Event | None = None,
                _allow_resume: bool = True,
                tmp_suffix: str | None = None,
-               speed_limit_bps: int = 0) -> str:
+               speed_limit_bps: int = 0,
+               _size_retried: bool = False) -> str:
         """上传并返回最终远程名（str）。临时文件+改名；SIZE 校验；REST 续传。
 
         tmp_suffix：临时名随机后缀。调用方（引擎）每任务固定一个后缀，
         取消/暂停后续传才能找到同一个临时文件；直接调用不传时每次随机生成。
         speed_limit_bps：S12 每设备限速（字节/秒），0=不限。
+        _size_retried：内部标记——SIZE 对不上时只自动从头重传一次，
+        第二次仍对不上就报失败，不无限循环。
         """
         local = Path(local_path)
         total = local.stat().st_size
@@ -151,7 +160,10 @@ class FtpConnection:
         final_path = f"{remote_dir}/{remote_name}" if remote_dir else remote_name
         sent = [0]
         resume_from = 0
-        # 续传探测：只认本次任务的临时名；有部分数据且服务端支持 REST 才续传
+        # 续传探测：只认本次任务的临时名；有部分数据且服务端支持 REST 才续传。
+        # v6 S1：重传前先校验 .part 大小与服务端 SIZE——.part 大小不在
+        # (0, 本地大小) 区间时（0 字节残留 / 大小 ≥ 本地 / 异常值），
+        # 直接删掉从头传，不拿一个对不上的断点去续传。
         if _allow_resume:
             existing = self.remote_size(tmp_path)
             if existing and 0 < existing < total:
@@ -159,8 +171,16 @@ class FtpConnection:
                     resume_from = existing
                     log.info("断点续传 %s：从 %d 字节继续", remote_name, existing)
                 else:
-                    log.warning("服务端不支持 REST，%s 从头重传", remote_name)
+                    # v6 S1：续传失败写清原因（不只写“续传失败”）——
+                    # 这里是服务端拒绝 REST <existing>。
+                    log.warning("断点续传失败：服务端拒绝 REST %d（%s），"
+                                "从头重传", existing, remote_name)
                     self._delete_remote(tmp_path)
+            elif existing is not None:
+                log.warning("断点续传跳过：临时文件 %s 大小 %d 字节与本地 "
+                            "%d 字节对不上（0 字节残留或已传完/异常），"
+                            "删掉后从头传", tmp_name, existing, total)
+                self._delete_remote(tmp_path)
         sent[0] = resume_from
         started = time.monotonic()
 
@@ -213,15 +233,22 @@ class FtpConnection:
                 "服务端不支持 SIZE，传完无法校验大小（未确认是否传完整），请换一个 FTP 服务端或重试",
                 raw_output=f"SIZE unavailable for {tmp_path}")
         if got != total:
+            # v6 S1：SIZE 对不上自动从头重传一次再报失败（不只续传后才重传，
+            # 从头传也一样可能写不全）；重传原因写清具体数字，不只写“续传失败”。
+            # 第二次仍对不上就报失败，不无限循环。
             self._delete_remote(tmp_path)
-            if resume_from:
-                log.warning("服务端可能忽略了 REST，%s 退化为从头重传", remote_name)
+            if not _size_retried:
+                log.warning("传完校验失败：%s 大小不一致（本地 %d，设备上 %d，"
+                            "续传起点 %d），疑似服务端忽略 REST 或写入不完整，"
+                            "自动从头重传一次", remote_name, total, got, resume_from)
                 return self.upload(local_path, remote_name, progress_cb,
                                    cancel_event, _allow_resume=False,
                                    tmp_suffix=tmp_suffix,
-                                   speed_limit_bps=speed_limit_bps)
+                                   speed_limit_bps=speed_limit_bps,
+                                   _size_retried=True)
             raise TransferOutcomeUncertain(
-                f"传完校验失败：大小不一致（本地 {total}，设备上 {got}），可能传坏了",
+                f"传完校验失败：大小不一致（本地 {total}，设备上 {got}），"
+                "从头重传一次后仍对不上，可能传坏了",
                 raw_output=f"SIZE mismatch local={total} remote={got}")
 
         # P0-1 安全改名：正式文件存在时先移开到备份名，再改名，失败回滚。

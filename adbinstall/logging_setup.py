@@ -1,9 +1,14 @@
-"""日志：控制台 + 滚动文件。日志里不许出现密码/配对码。"""
+"""日志：控制台 + 按天滚动文件。日志里不许出现密码/配对码。
+
+v5 S3：日志按天滚动（TimedRotatingFileHandler，每天一个文件
+adbinstall.log.YYYY-MM-DD），保留 retention_days 天（默认 30 天，
+设置里的 log_retention_days 可改），过期自动清理；脱敏过滤器保留。
+"""
 from __future__ import annotations
 
 import logging
 import os
-from logging.handlers import RotatingFileHandler
+from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 
 from .utils import redact_secrets
@@ -30,7 +35,13 @@ def default_log_dir() -> Path:
     return Path.home() / ".config" / "AdbBatchInstaller" / "logs"
 
 
-def setup_logging(log_dir: Path | None = None, level: int = logging.INFO) -> logging.Logger:
+def setup_logging(log_dir: Path | None = None, level: int = logging.INFO,
+                  retention_days: int = 30) -> logging.Logger:
+    """控制台 + 按天滚动文件日志。
+
+    retention_days：日志保留天数（默认 30；UI 侧传设置里的
+    log_retention_days）。每天一个文件，过期自动清理。
+    """
     log_dir = Path(log_dir) if log_dir else default_log_dir()
     log_dir.mkdir(parents=True, exist_ok=True)
     logger = logging.getLogger("adbinstall")
@@ -43,8 +54,9 @@ def setup_logging(log_dir: Path | None = None, level: int = logging.INFO) -> log
     console.setFormatter(fmt)
     console.addFilter(_RedactFilter())
     logger.addHandler(console)
-    fh = RotatingFileHandler(log_dir / "adbinstall.log", maxBytes=5 * 1024 * 1024,
-                             backupCount=5, encoding="utf-8")
+    fh = TimedRotatingFileHandler(
+        log_dir / "adbinstall.log", when="midnight", interval=1,
+        backupCount=max(1, int(retention_days or 30)), encoding="utf-8")
     fh.setFormatter(fmt)
     fh.addFilter(_RedactFilter())
     logger.addHandler(fh)

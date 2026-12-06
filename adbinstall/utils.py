@@ -112,6 +112,11 @@ def redact_secrets(text: str) -> str:
     """日志脱敏：密码、配对码不进日志。"""
     if not text:
         return text
-    text = re.sub(r"(?i)(password\s*[:=]\s*)\S+", r"\1******", text)
+    # 值模式停在空白/中英文标点处：否则 "password=abc，配对码 999999"
+    # 里的 \S+ 会把“，配对码”也吞掉，只剩裸数字漏网。
+    text = re.sub(r"(?i)(password\s*[:=]\s*)[^\s,，；;]+", r"\1******", text)
     text = re.sub(r"(?i)(pair(?:ing)?\s*code\s*[:=]\s*)\d+", r"\1******", text)
+    # 中文同款：“配对码 999999”“密码：secret”同样不出日志/不出包。
+    text = re.sub(r"(配对码\s*[:：=]?\s*)\d+", r"\1******", text)
+    text = re.sub(r"(密码\s*[:：=]\s*)[^\s,，；;]+", r"\1******", text)
     return text

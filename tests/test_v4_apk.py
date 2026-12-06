@@ -240,25 +240,29 @@ def test_no_native_libs_text(tmp_path):
     assert permission_text(apk) == "无"
 
 
-def test_detail_rows_eight_items(tmp_path):
+def test_detail_rows_ten_items(tmp_path):
+    # v6 S10：详情从 8 项加到 10 项（新增“文件 SHA-256”“渠道”）。
     apk_path = _write_apk(tmp_path, "d.apk",
                           permissions=["android.permission.INTERNET"],
                           abis=["x86_64"], min_sdk=26, target_sdk=33)
     apk = parse_apk(str(apk_path))
     rows = detail_rows(apk)
     labels = [label for label, _ in rows]
-    assert labels[:8] == ["包名", "版本", "版本码", "最低/目标 SDK", "大小",
-                          "签名 SHA-256", "权限", "架构"]
+    assert labels == ["包名", "版本", "版本码", "最低/目标 SDK", "大小",
+                      "签名 SHA-256", "文件 SHA-256", "渠道", "权限", "架构"]
     values = dict(rows)
     assert values["包名"] == "com.example.test"
     assert values["版本"] == "1.0"
     assert values["版本码"] == "1"
     assert values["最低/目标 SDK"] == "最低 API 26 / 目标 API 33"
     assert values["签名 SHA-256"] == "签名未知"
+    assert values["文件 SHA-256"] == hashlib.sha256(
+        apk_path.read_bytes()).hexdigest()
+    assert values["渠道"] == "未知渠道"
     assert values["权限"] == "android.permission.INTERNET"
     assert values["架构"] == "x86_64"
     text = format_apk_details(apk)
-    for label in labels[:8]:
+    for label in labels:
         assert label in text
 
 

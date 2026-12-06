@@ -84,12 +84,20 @@ def test_add_group_and_duplicates():
     assert group_core.list_groups(s) == ["柜台组", "测试组"]
 
 
-def test_set_device_groups_auto_creates_group():
+def test_set_device_groups_requires_defined_group():
+    # v5 P2-21：未定义的分组名不再自动新建——记 warning 后丢弃；
+    # 新建分组请先调 add_group()。大小写仅差时按定义拼写归一。
     s = Settings()
     out = group_core.set_device_groups(s, "d1", ["柜台组", "柜台组", ""])
+    assert out == []  # 未定义，全部丢弃
+    assert group_core.list_groups(s) == []
+    assert group_core.get_device_groups(s, "d1") == []
+    assert group_core.add_group(s, "柜台组") is True
+    out = group_core.set_device_groups(s, "d1", ["柜台组", "柜台组", ""])
     assert out == ["柜台组"]
-    assert group_core.list_groups(s) == ["柜台组"]  # 未定义的分组自动新建
+    assert group_core.list_groups(s) == ["柜台组"]  # 定义过的分组才保留
     assert group_core.get_device_groups(s, "d1") == ["柜台组"]
+    assert group_core.set_device_groups(s, "d1", ["柜台组"]) == ["柜台组"]
     assert group_core.set_device_groups(s, "d1", []) == []
     assert group_core.get_device_groups(s, "d1") == []
     assert s.device_group_map == {}  # 空分组不留空映射
@@ -97,6 +105,8 @@ def test_set_device_groups_auto_creates_group():
 
 def test_rename_group_syncs_map_and_devices():
     s = Settings()
+    group_core.add_group(s, "柜台组")
+    group_core.add_group(s, "测试组")
     devs = [_dev("d1", ["柜台组"]), _dev("d2", ["柜台组", "测试组"]),
             _dev("d3", ["测试组"])]
     group_core.set_device_groups(s, "d1", ["柜台组"], devices=devs)
@@ -116,6 +126,8 @@ def test_rename_group_syncs_map_and_devices():
 
 def test_delete_group_only_ungroups_not_devices():
     s = Settings()
+    group_core.add_group(s, "柜台组")
+    group_core.add_group(s, "测试组")
     devs = [_dev("d1", ["柜台组"]), _dev("d2", ["柜台组", "测试组"])]
     group_core.set_device_groups(s, "d1", ["柜台组"], devices=devs)
     group_core.set_device_groups(s, "d2", ["柜台组", "测试组"], devices=devs)
@@ -131,6 +143,8 @@ def test_delete_group_only_ungroups_not_devices():
 
 def test_apply_and_sync_roundtrip():
     s = Settings()
+    group_core.add_group(s, "柜台组")
+    group_core.add_group(s, "测试组")
     group_core.set_device_groups(s, "d1", ["柜台组"])
     group_core.set_device_groups(s, "d2", ["测试组"])
     # 刷新后新建的 DeviceInfo 对象没有 groups，按映射回填。

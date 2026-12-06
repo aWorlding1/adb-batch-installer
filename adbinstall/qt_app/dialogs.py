@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import sys
 import time
 from pathlib import Path
 
@@ -175,6 +176,191 @@ class WifiDialog(QDialog):
             self._validate_addr()
 
 
+class AboutDialog(QDialog):
+    """P1-9 / S10：“关于”弹窗——版本号 + GitHub 地址 + MIT 声明，
+    外加启动自检（逐项打勾/打叉并给修复入口）与更新检查（有新版只提示，
+    不下载、不自动安装）。菜单与设置里的入口都进这里。"""
+
+    GITHUB_URL = "https://github.com/aWorlding1/adb-batch-installer"
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("关于 ADB 批量安装工具")
+        self.setMinimumWidth(520)
+        try:
+            from .. import __version__ as _ver
+        except Exception:
+            _ver = "未知"
+        self._version = _ver
+        root = QVBoxLayout(self)
+
+        title = QLabel(f"ADB 批量安装工具  v{_ver}")
+        title.setStyleSheet("font-size: 16px; font-weight: bold;")
+        root.addWidget(title)
+        link = QLabel(f"项目地址：<a href=\"{self.GITHUB_URL}\">{self.GITHUB_URL}</a>")
+        link.setTextFormat(Qt.RichText)
+        link.setOpenExternalLinks(True)
+        link.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.LinksAccessibleByMouse)
+        root.addWidget(link)
+        lic = QLabel("本工具以 MIT 许可证开源（MIT License）。")
+        lic.setWordWrap(True)
+        root.addWidget(lic)
+
+        # S10：启动自检——逐项检查并给修复入口
+        g = QGroupBox("启动自检")
+        v = QVBoxLayout(g)
+        self.check_rows = QVBoxLayout()
+        v.addLayout(self.check_rows)
+        self._check_widgets: list[QWidget] = []
+        fix_row = QHBoxLayout()
+        self.fix_adb_btn = QPushButton("选择 adb 路径…")
+        self.fix_adb_btn.clicked.connect(self._fix_adb_path)
+        self.fix_adb_btn.hide()
+        fix_row.addWidget(self.fix_adb_btn)
+        # 新 P2-16：CI 状态项的修复入口（CI 不在仓库里 / 版本三处不一致时可见，
+        # 点开 GitHub Actions 看最近一次运行）。
+        self.fix_ci_btn = QPushButton("查看 CI（GitHub Actions）")
+        self.fix_ci_btn.clicked.connect(self._open_ci_page)
+        self.fix_ci_btn.hide()
+        fix_row.addWidget(self.fix_ci_btn)
+        fix_row.addStretch()
+        v.addLayout(fix_row)
+        root.addWidget(g)
+        self._run_self_checks()
+
+        # S10：更新检查——启动时查 GitHub Releases，有新版只提示不下载
+        g2 = QGroupBox("更新检查")
+        v2 = QVBoxLayout(g2)
+        self.update_lbl = QLabel("正在检查更新…")
+        self.update_lbl.setWordWrap(True)
+        self.update_lbl.setTextFormat(Qt.RichText)
+        self.update_lbl.setOpenExternalLinks(True)
+        v2.addWidget(self.update_lbl)
+        upd_row = QHBoxLayout()
+        self.update_btn = QPushButton("检查更新")
+        self.update_btn.clicked.connect(self._check_update)
+        upd_row.addWidget(self.update_btn)
+        upd_row.addStretch()
+        v2.addLayout(upd_row)
+        root.addWidget(g2)
+
+        close_btn = QDialogButtonBox(QDialogButtonBox.Close)
+        close_btn.rejected.connect(self.reject)
+        root.addWidget(close_btn)
+        self._update_worker = None
+        self._update_thread = None
+        self._check_update()
+
+    # -- 自检 ----------------------------------------------------------------
+    def _run_self_checks(self) -> list[dict]:
+        """逐项检查：adb 是否找到、Python/Qt 版本、设置文件是否损坏、
+        CI 状态（工作流在不在仓库里、版本号三处一致否）。
+        返回 [{"name", "ok", "detail"}]，供界面与测试用。"""
+        checks: list[dict] = []
+        adb_path = core.find_adb()
+        checks.append({
+            "name": "adb",
+            "ok": adb_path is not None,
+            "detail": f"已找到：{adb_path}" if adb_path else
+                      "未找到 adb：请安装 Android platform-tools，"
+                      "或点下面按钮手动选择 adb",
+        })
+        py = sys.version.split()[0]
+        checks.append({
+            "name": "Python",
+            "ok": sys.version_info >= (3, 9),
+            "detail": f"Python {py}",
+        })
+        try:
+            import PySide6
+            qt_ver = getattr(PySide6, "__version__", "?")
+            checks.append({"name": "Qt", "ok": True,
+                           "detail": f"PySide6 {qt_ver}"})
+        except Exception as exc:  # noqa: BLE001
+            checks.append({"name": "Qt", "ok": False,
+                           "detail": f"PySide6 不可用：{exc}"})
+        corrupt = getattr(core.settings, "corrupt_file", None)
+        overlay_corrupt = getattr(core.settings, "overlay_corrupt_file", None)
+        bad = corrupt or overlay_corrupt
+        checks.append({
+            "name": "设置文件",
+            "ok": bad is None,
+            "detail": "正常" if bad is None else
+                      f"已损坏，已恢复默认，旧文件在 {bad}",
+        })
+        # 新 P2-16：自检补“CI 状态”项——CI 工作流文件在不在仓库里、
+        # 版本号三处一致否（__init__.py / assets/version_info.txt /
+        # adb_installer.spec）。只做本地静态检查，离线也可用。
+        try:
+            from . import v6_compat as _v6
+            ci = _v6.ci_status()
+            checks.append({
+                "name": "CI 状态",
+                "ok": bool(ci["ci_workflow_exists"] and ci["consistent"]),
+                "detail": ci["detail"],
+            })
+        except Exception as exc:  # noqa: BLE001 - 自检本身不许崩
+            checks.append({"name": "CI 状态", "ok": False,
+                           "detail": f"检查失败：{exc}"})
+        for w in self._check_widgets:
+            w.deleteLater()
+        self._check_widgets = []
+        for c in checks:
+            mark = "✓" if c["ok"] else "✗"
+            lbl = QLabel(f"{mark} {c['name']}：{c['detail']}")
+            lbl.setWordWrap(True)
+            lbl.setStyleSheet("" if c["ok"] else "color: #D1242F;")
+            self.check_rows.addWidget(lbl)
+            self._check_widgets.append(lbl)
+        self.fix_adb_btn.setVisible(not checks[0]["ok"])
+        ci_ok = checks[-1]["ok"] if checks and checks[-1]["name"] == "CI 状态" else True
+        self.fix_ci_btn.setVisible(not ci_ok)
+        return checks
+
+    def _open_ci_page(self) -> None:
+        """新 P2-16：CI 状态项的修复入口——打开 GitHub Actions 看运行状态；
+        版本三处不一致时去跑 scripts/bump_version.py --check 看差在哪。"""
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        QDesktopServices.openUrl(QUrl(
+            "https://github.com/aWorlding1/adb-batch-installer/actions"))
+        QMessageBox.information(
+            self, "CI 状态",
+            "已在浏览器打开 GitHub Actions。\n"
+            "版本号三处不一致时，在仓库根目录跑：\n"
+            "python scripts/bump_version.py --check")
+
+    def _fix_adb_path(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择 adb", "", "adb 可执行文件 (adb adb.exe);;所有文件 (*)")
+        if not path:
+            return
+        core.settings.set("adb_path", path)
+        core.settings.save()
+        self._run_self_checks()
+
+    # -- 更新检查 ------------------------------------------------------------
+    def _check_update(self) -> None:
+        from .workers import UpdateCheckWorker, run_in_thread
+        self.update_lbl.setText("正在检查更新…")
+        self.update_btn.setEnabled(False)
+        worker = UpdateCheckWorker(self._version)
+        worker.done.connect(self._on_update_checked)
+        worker.finished.connect(lambda: self.update_btn.setEnabled(True))
+        self._update_worker = worker
+        self._update_thread = run_in_thread(worker)
+
+    def _on_update_checked(self, has_update: bool, tag: str, info: str) -> None:
+        if not tag:
+            self.update_lbl.setText(info or "检查更新失败（网络不通时可忽略）。")
+        elif has_update:
+            self.update_lbl.setText(
+                f"有新版 {tag}，去下载：<a href=\"{info}\">GitHub Releases</a>"
+                "（只提示，不自动下载安装）。")
+        else:
+            self.update_lbl.setText(f"已是最新版（当前 v{self._version}，最新 {tag}）。")
+
+
 class SettingsDialog(QDialog):
     """高级设置：人话标签 + 后果说明；默认值只从 core_adapter.DEFAULTS 读。"""
 
@@ -202,6 +388,13 @@ class SettingsDialog(QDialog):
         self.launch_cb = QCheckBox("安装后启动应用（多台设备会同时打开应用）")
         self.launch_cb.setChecked(bool(s.get("launch_after_install")))
         f.addRow(self.launch_cb)
+        # v5 M4：失败自动重跑一次（仅超时/瞬断类；签名冲突、空间不足、
+        # 降级拒绝永不自动重跑），默认开。
+        self.auto_retry_cb = QCheckBox(
+            "失败自动重跑一次（仅超时 / 设备瞬断类失败；签名冲突、空间不足、"
+            "降级拒绝不重跑）")
+        self.auto_retry_cb.setChecked(bool(s.get("auto_retry_failed", True)))
+        f.addRow(self.auto_retry_cb)
         root.addWidget(g)
 
         g2 = QGroupBox("并发")
@@ -223,6 +416,19 @@ class SettingsDialog(QDialog):
         self.global_spin.setRange(1, 16)
         self.global_spin.setValue(int(s.get("global_concurrency", 8)))
         f2.addRow("全局并发（所有设备加起来同时跑几个任务）", self.global_spin)
+        # v5 M5：超时倍率（0.5×–2×，默认 1×；大包 / WiFi 慢时调大，
+        # 小包失败时调小可早点报超时）。
+        from PySide6.QtWidgets import QDoubleSpinBox
+        self.timeout_mult_spin = QDoubleSpinBox()
+        self.timeout_mult_spin.setRange(0.5, 2.0)
+        self.timeout_mult_spin.setSingleStep(0.1)
+        self.timeout_mult_spin.setDecimals(1)
+        try:
+            self.timeout_mult_spin.setValue(
+                float(s.get("timeout_multiplier", 1.0) or 1.0))
+        except (TypeError, ValueError):
+            self.timeout_mult_spin.setValue(1.0)
+        f2.addRow("超时倍率（0.5×–2×，默认 1×）", self.timeout_mult_spin)
         root.addWidget(g2)
 
         g3 = QGroupBox("ADB / FTP")
@@ -239,6 +445,13 @@ class SettingsDialog(QDialog):
         self.ftp_port_spin.setRange(1, 65535)
         self.ftp_port_spin.setValue(int(s.get("ftp_port", 2121)))
         f3.addRow("FTP 默认端口", self.ftp_port_spin)
+        # v5 M6：FTP 扫描端口列表（逗号分隔，1–65535 校验；默认 2121, 21）。
+        self.ftp_ports_edit = QLineEdit(core.scan_ports_text())
+        self.ftp_ports_edit.setPlaceholderText("如 2121, 21, 2122")
+        self.ftp_ports_edit.setToolTip(
+            "扫描局域网 FTP 设备时一起扫的端口，逗号分隔，每项 1–65535。"
+            "MT 管理器版本不同端口可能不同，扫不到就等于设备不存在。")
+        f3.addRow("FTP 扫描端口", self.ftp_ports_edit)
         self.ftp_dir_edit = QLineEdit(s.get("ftp_remote_dir") or "")
         self.ftp_dir_edit.setPlaceholderText("留空为服务器根目录，如 /Download")
         f3.addRow("FTP 远程目录", self.ftp_dir_edit)
@@ -296,12 +509,54 @@ class SettingsDialog(QDialog):
         self.track_cb = QCheckBox("USB 插拔自动刷新（插上线就自动刷新设备列表；默认关闭）")
         self.track_cb.setChecked(bool(s.get("track_devices_enabled", False)))
         f5.addRow(self.track_cb)
+        # v5 M10：WiFi 断线自动重连（默认开；掉线后按 30/60/120 秒退避重试，
+        # 最多 5 次；手动断开的不追）。
+        self.wifi_reconnect_cb = QCheckBox(
+            "WiFi 断线自动重连（掉线后自动重连，连上恢复在线并提示；"
+            "手动断开的不追；默认开启）")
+        self.wifi_reconnect_cb.setChecked(
+            bool(s.get("wifi_reconnect_enabled", True)))
+        f5.addRow(self.wifi_reconnect_cb)
         root.addWidget(g5)
 
+        # v6：更新与预检（新 P2-16 / S2 / M8）。
+        g6 = QGroupBox("更新与预检")
+        f6 = QFormLayout(g6)
+        # 新 P2-16：启动时检查更新开关（默认开；离线环境不再每次启动等
+        # 8 秒超时后台请求——关掉后启动时不查）。
+        self.check_update_cb = QCheckBox(
+            "启动时检查更新（关掉后启动时不再联网查 GitHub Releases，"
+            "离线环境启动更快）")
+        self.check_update_cb.setChecked(bool(s.get("check_update_on_startup", True)))
+        f6.addRow(self.check_update_cb)
+        # S2：空间不足时“拦截/只提示”（默认只提示，避免误拦）。
+        self.space_mode_combo = QComboBox()
+        self.space_mode_combo.addItems(["只提示", "拦截"])
+        self.space_mode_combo.setCurrentText(
+            str(s.get("space_precheck_mode", "提示") or "提示"))
+        f6.addRow("空间不足时", self.space_mode_combo)
+        # M8：并发自动/手动（默认手动；自动模式下每次调整的原因写进日志）。
+        self.concurrency_combo = QComboBox()
+        self.concurrency_combo.addItems(["手动", "自动"])
+        self.concurrency_combo.setCurrentText(
+            str(s.get("concurrency_mode", "手动") or "手动"))
+        self.concurrency_combo.setToolTip(
+            "自动：按在线设备数和历史平均耗时小步调并发（每次 ±1，永不超过"
+            "全局并发上限），调整原因写进日志；手动：并发保持设置值不变。")
+        f6.addRow("并发模式", self.concurrency_combo)
+        root.addWidget(g6)
+
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        about_btn = buttons.addButton("关于…", QDialogButtonBox.HelpRole)
+        about_btn.clicked.connect(self._open_about)
         buttons.accepted.connect(self._save_and_accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
+
+    def _open_about(self) -> None:
+        """P1-9：设置里的“关于”入口（与菜单里的入口进同一个弹窗）。"""
+        dlg = AboutDialog(self)
+        dlg.exec()
 
     def _browse_adb(self) -> None:
         from PySide6.QtWidgets import QFileDialog
@@ -358,13 +613,24 @@ class SettingsDialog(QDialog):
         core.delete_device_group(name)
         self._refresh_group_list()
 
-    def _save_and_accept(self) -> None:
+    def _save_and_accept(self) -> bool:
+        """保存设置并关闭；扫描端口填错时弹提示并不关闭（返回 False）。"""
+        ports = core.parse_scan_ports(self.ftp_ports_edit.text())
+        if ports is None:
+            QMessageBox.warning(
+                self, "扫描端口不对",
+                "FTP 扫描端口请填 1–65535 的数字，用逗号分隔，"
+                "如 2121, 21, 2122。")
+            return False
         core.settings.update(
             install_replace=self.replace_cb.isChecked(),
             grant_permissions=self.grant_cb.isChecked(),
             allow_downgrade=self.downgrade_cb.isChecked(),
             allow_test_packages=self.test_cb.isChecked(),
             launch_after_install=self.launch_cb.isChecked(),
+            auto_retry_failed=self.auto_retry_cb.isChecked(),
+            timeout_multiplier=float(self.timeout_mult_spin.value()),
+            ftp_scan_ports=ports,
             usb_concurrency=self.usb_spin.value(),
             wifi_concurrency=self.wifi_spin.value(),
             ftp_concurrency=self.ftp_spin.value(),
@@ -375,9 +641,14 @@ class SettingsDialog(QDialog):
             ftp_speed_limit_mbps=float(self.ftp_speed_spin.value()),
             theme_mode=self.theme_combo.currentData(),
             track_devices_enabled=self.track_cb.isChecked(),
+            wifi_reconnect_enabled=self.wifi_reconnect_cb.isChecked(),
+            check_update_on_startup=self.check_update_cb.isChecked(),
+            space_precheck_mode=self.space_mode_combo.currentText(),
+            concurrency_mode=self.concurrency_combo.currentText(),
         )
         core.settings.save()
         self.accept()
+        return True
 
 
 class FtpDeviceDialog(QDialog):
@@ -775,9 +1046,9 @@ class HistoryDialog(QDialog):
         filt.addWidget(self.result_combo)
         root.addLayout(filt)
 
-        self.table = QTableWidget(0, 7)
+        self.table = QTableWidget(0, 8)
         self.table.setHorizontalHeaderLabels(
-            ["时间", "模式", "设备", "APK", "成功", "已送达", "失败"])
+            ["时间", "模式", "设备", "APK", "成功", "已送达", "失败", "备注"])
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -790,6 +1061,26 @@ class HistoryDialog(QDialog):
         self.export_btn = QPushButton("导出历史")
         self.export_btn.clicked.connect(self._on_export)
         btns.addWidget(self.export_btn)
+        # S8：每条历史写一句备注（重跑时备注跟着显示，备注可搜索）。
+        self.note_btn = QPushButton("写备注")
+        self.note_btn.clicked.connect(self._on_write_note)
+        btns.addWidget(self.note_btn)
+        # 新 P1-2：预设页与历史页各加“导出预设/导入预设”按钮（调核心 bundle）。
+        self.export_presets_btn = QPushButton("导出预设")
+        self.export_presets_btn.clicked.connect(self._on_export_presets)
+        btns.addWidget(self.export_presets_btn)
+        self.import_presets_btn = QPushButton("导入预设")
+        self.import_presets_btn.clicked.connect(self._on_import_presets)
+        btns.addWidget(self.import_presets_btn)
+        # M6：统计仪表盘入口。
+        self.dashboard_btn = QPushButton("统计仪表盘")
+        self.dashboard_btn.clicked.connect(self._on_dashboard)
+        btns.addWidget(self.dashboard_btn)
+        # M9：历史页“打包失败日志”（选中记录无失败任务时置灰）。
+        self.pack_log_btn = QPushButton("打包失败日志")
+        self.pack_log_btn.setToolTip("把选中这批的失败任务原文 + 设备/APK 信息打成一个 zip")
+        self.pack_log_btn.clicked.connect(self._on_pack_log)
+        btns.addWidget(self.pack_log_btn)
         self.delete_btn = QPushButton("删除选中")
         self.delete_btn.clicked.connect(self._on_delete)
         btns.addWidget(self.delete_btn)
@@ -798,7 +1089,45 @@ class HistoryDialog(QDialog):
         close_btn.clicked.connect(self.accept)
         btns.addWidget(close_btn)
         root.addLayout(btns)
+        self.table.currentCellChanged.connect(lambda *a: self._update_pack_button())
         self._reload()
+
+    def _update_pack_button(self) -> None:
+        """M9：选中记录有 FAILED/UNVERIFIED 任务时才可打包，否则置灰。"""
+        rec = self._selected_record()
+        has_failed = bool(rec) and any(
+            str((t or {}).get("status", "")).upper() in ("FAILED", "UNVERIFIED")
+            for t in (rec.get("tasks") or []))
+        self.pack_log_btn.setEnabled(has_failed)
+
+    def _on_pack_log(self) -> None:
+        """M9：历史页打包失败日志（调核心 build_failure_log_zip）。"""
+        from pathlib import Path as _Path
+        rec = self._selected_record()
+        if rec is None:
+            return
+        failed = [t for t in (rec.get("tasks") or [])
+                  if str((t or {}).get("status", "")).upper()
+                  in ("FAILED", "UNVERIFIED")]
+        if not failed:
+            QMessageBox.information(self, "打包失败日志", "选中的这批没有失败任务，无需打包。")
+            return
+        out_dir = _Path.home() / "Downloads"
+        if not out_dir.exists():
+            out_dir = _Path.cwd()
+        snapshot = {"record_started_at": rec.get("started_at", ""),
+                    "mode": rec.get("mode", ""),
+                    "total": rec.get("total", 0),
+                    "failed": rec.get("failed", 0)}
+        try:
+            path = core.build_failure_log_zip(
+                failed, [], snapshot, "", str(out_dir))
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "打包失败", f"打包失败日志失败：{exc}")
+            return
+        QMessageBox.information(
+            self, "打包失败日志",
+            f"失败日志已打包：\n{path}\n\n可把这个 zip 发给别人定位问题。")
 
     # -- 内部 ----------------------------------------------------------------
     @staticmethod
@@ -840,12 +1169,22 @@ class HistoryDialog(QDialog):
     def _matches(self, r: dict) -> bool:
         dev_q = self.device_edit.text().strip().lower()
         pkg_q = self.package_edit.text().strip().lower()
-        if dev_q and not any(dev_q in str(d).lower()
-                             for d in self._record_devices(r)):
-            return False
-        if pkg_q and not any(pkg_q in str(a).lower()
-                             for a in self._record_apks(r)):
-            return False
+        # S8：备注可搜索——设备/包名框里的关键词命中备注也算命中。
+        try:
+            from . import v6_compat as _v6
+            note = _v6.get_history_note(r).lower()
+        except Exception:
+            note = ""
+        if dev_q:
+            dev_hit = any(dev_q in str(d).lower()
+                          for d in self._record_devices(r))
+            if not dev_hit and dev_q not in note:
+                return False
+        if pkg_q:
+            pkg_hit = any(pkg_q in str(a).lower()
+                          for a in self._record_apks(r))
+            if not pkg_hit and pkg_q not in note:
+                return False
         res = self.result_combo.currentText()
         if res == "全部成功" and r.get("failed", 0) > 0:
             return False
@@ -860,6 +1199,11 @@ class HistoryDialog(QDialog):
         self._visible = rows
         self.table.setRowCount(len(rows))
         for i, r in enumerate(rows):
+            try:
+                from . import v6_compat as _v6
+                note = _v6.get_history_note(r)
+            except Exception:
+                note = ""
             cells = [
                 self._fmt_time(r.get("started_at", "")),
                 {"adb": "ADB 安装", "ftp": "FTP 推包", "mixed": "混合"}.get(
@@ -869,9 +1213,11 @@ class HistoryDialog(QDialog):
                 str(r.get("success", 0)),
                 str(r.get("pushed", 0)),
                 str(r.get("failed", 0)),
+                note,
             ]
             for c, v in enumerate(cells):
                 self.table.setItem(i, c, QTableWidgetItem(v))
+        self._update_pack_button()
 
     def _selected_record(self) -> dict | None:
         row = self.table.currentRow()
@@ -902,6 +1248,90 @@ class HistoryDialog(QDialog):
                             r.get("success", 0), r.get("pushed", 0),
                             r.get("failed", 0), f"{r.get('duration', 0) or 0:.1f}"])
 
+    def _on_write_note(self) -> None:
+        """S8：给选中历史写一句备注（重跑时备注跟着显示，见主窗口 _rerun_history）。"""
+        from . import v6_compat as _v6
+        rec = self._selected_record()
+        if rec is None:
+            QMessageBox.information(self, "写备注", "请先在列表里选一条历史记录。")
+            return
+        cur = _v6.get_history_note(rec)
+        note, ok = QInputDialog.getText(
+            self, "历史备注", "给这批写一句备注（如“周三门店那批，有 2 台 WiFi 掉线”）：",
+            text=cur)
+        if not ok:
+            return
+        _v6.set_history_note(rec, note)
+        self._rebuild()
+
+    def _on_export_presets(self) -> None:
+        """新 P1-2：历史页导出预设（调核心 bundle.export_bundle）。"""
+        from . import v6_compat as _v6
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出预设", "adb-installer-presets.json",
+            "预设导出文件 (*.json)")
+        if not path:
+            return
+        try:
+            out = _v6.export_presets_bundle(path)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "导出预设失败", f"导出预设失败：{exc}")
+            return
+        QMessageBox.information(self, "导出预设", f"预设已导出：\n{out}")
+
+    def _on_import_presets(self) -> None:
+        """新 P1-2：历史页导入预设。导入前用 preview_bundle 查将覆盖的
+        同名预设，弹确认并打印被覆盖的预设名；全坏文件明确报错。"""
+        from . import v6_compat as _v6
+        path, _ = QFileDialog.getOpenFileName(
+            self, "导入预设", "", "预设导出文件 (*.json)")
+        if not path:
+            return
+        preview = _v6.preview_bundle(path)
+        if preview.get("errors"):
+            QMessageBox.warning(
+                self, "导入预设失败",
+                "导入文件损坏，无法导入：\n" + "\n".join(preview["errors"]))
+            return
+        try:
+            existing = {p.get("name", "") for p in core.list_presets()}
+        except Exception:
+            existing = set()
+        overwrite = [n for n in (preview.get("presets") or []) if n in existing]
+        if overwrite:
+            if QMessageBox.question(
+                    self, "导入预设",
+                    "导入会覆盖以下同名预设：\n" + "\n".join(f"• {n}" for n in overwrite)
+                    + "\n\n确定要覆盖吗？",
+                    QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+                return
+        try:
+            result = _v6.import_presets_bundle(path)
+        except Exception as exc:  # noqa: BLE001 - 全坏文件明确报错
+            QMessageBox.warning(self, "导入预设失败", f"导入失败：{exc}")
+            return
+        imported = int(result.get("presets_imported", 0)) + int(
+            result.get("history_imported", 0))
+        errors = result.get("errors") or []
+        if imported == 0 and errors:
+            QMessageBox.warning(
+                self, "导入预设失败",
+                "一个都没导进去：\n" + "\n".join(errors))
+            return
+        msg = (f"已导入预设 {result.get('presets_imported', 0)} 个、"
+               f"历史 {result.get('history_imported', 0)} 条")
+        if overwrite:
+            msg += "\n被覆盖的预设：" + "、".join(overwrite)
+        if errors:
+            msg += "\n注意：\n" + "\n".join(errors)
+        QMessageBox.information(self, "导入预设", msg)
+        self._reload()
+
+    def _on_dashboard(self) -> None:
+        """M6：统计仪表盘（只读 history.json 做聚合）。"""
+        dlg = DashboardDialog(self)
+        dlg.exec()
+
     def _on_delete(self) -> None:
         rec = self._selected_record()
         if rec is None:
@@ -929,11 +1359,31 @@ class ApkDetailsDialog(QDialog):
             val_lbl.setWordWrap(True)
             val_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
             form.addRow(label, val_lbl)
+        # S10：详情弹窗加文件 SHA-256 与渠道。文件 SHA-256 是对文件本身算的
+        # （与“签名 SHA-256”不同：签名是对证书算的，文件是对整个 APK 算的，
+        # 传错文件时靠文件 SHA-256 对上号）；渠道优先用核心解析结果的
+        # channel 字段，没有时从文件名推断，推断不出写“未知渠道”，不猜。
+        if apk is not None:
+            from . import v6_compat as _v6
+            file_sha = _v6.file_sha256(apk.path) if apk.path else None
+            self._file_sha = file_sha or ""
+            sha_lbl = QLabel(file_sha or "文件不存在，算不出来")
+            sha_lbl.setWordWrap(True)
+            sha_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            form.addRow("文件 SHA-256", sha_lbl)
+            ch_lbl = QLabel(_v6.infer_channel(apk.path, apk))
+            ch_lbl.setWordWrap(True)
+            form.addRow("渠道", ch_lbl)
         root.addLayout(form)
         if apk is not None and apk.is_split:
+            # P2-7：分包提示里的 bundletool 下载链接做成可点的。
             hint = QLabel("这是分包文件：安装需用 bundletool；本机没有 bundletool 时"
-                          "安装任务会直接失败并给出下载链接，不会假装装上。")
+                          "安装任务会直接失败并给出下载链接，不会假装装上。"
+                          "<a href=\"https://github.com/google/bundletool/releases\">"
+                          "下载 bundletool</a>")
             hint.setWordWrap(True)
+            hint.setTextFormat(Qt.RichText)
+            hint.setOpenExternalLinks(True)
             hint.setObjectName("hintLabel")
             root.addWidget(hint)
         btns = QHBoxLayout()
@@ -943,6 +1393,10 @@ class ApkDetailsDialog(QDialog):
         self.copy_sig_btn = QPushButton("复制签名")
         self.copy_sig_btn.clicked.connect(self._copy_signature)
         btns.addWidget(self.copy_sig_btn)
+        self.copy_sha_btn = QPushButton("复制文件 SHA-256")
+        self.copy_sha_btn.clicked.connect(
+            lambda: self._copy(getattr(self, "_file_sha", ""), "文件 SHA-256"))
+        btns.addWidget(self.copy_sha_btn)
         btns.addStretch()
         close_btn = QPushButton("关闭")
         close_btn.clicked.connect(self.accept)
@@ -962,3 +1416,244 @@ class ApkDetailsDialog(QDialog):
 
     def _copy_signature(self) -> None:
         self._copy(self.apk.signature_sha256 or "", "签名 SHA-256")
+
+
+class DashboardDialog(QDialog):
+    """M6：统计仪表盘。只读 history.json 做聚合：累计安装次数、成功率、
+    常用 APK/设备排行、近 30 天曲线（表格呈现）；空历史显示“暂无数据”
+    不报错、不画空图。"""
+
+    def __init__(self, parent=None, runs: list | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("统计仪表盘")
+        self.resize(640, 480)
+        root = QVBoxLayout(self)
+        if runs is None:
+            try:
+                runs = core.list_history(limit=1000)
+            except Exception:
+                runs = []
+        from . import v6_compat as _v6
+        self.stats = _v6.compute_stats(runs or [])
+        if not (runs or []) or self.stats.get("total_installs", 0) == 0:
+            lbl = QLabel("暂无数据：还没有安装历史，先跑一批再回来。")
+            lbl.setWordWrap(True)
+            root.addWidget(lbl)
+        else:
+            total = self.stats["total_installs"]
+            rate = self.stats["success_rate"]
+            head = QLabel(f"累计安装 {total} 次 · 成功率 {rate * 100:.1f}%")
+            head.setStyleSheet("font-size: 15px; font-weight: bold;")
+            root.addWidget(head)
+            self._add_rank(root, "常用 APK 排行", self.stats.get("top_apks") or [],
+                           ("package", "count"), ("APK（包名）", "次数"))
+            self._add_rank(root, "常用设备排行", self.stats.get("top_devices") or [],
+                           ("device", "count"), ("设备", "次数"))
+            self._add_rank(root, "近 30 天（日期 / 总数 / 成功）",
+                           self.stats.get("daily_30d") or [],
+                           ("date", "total", "success"),
+                           ("日期", "总数", "成功"))
+        close_btn = QDialogButtonBox(QDialogButtonBox.Close)
+        close_btn.rejected.connect(self.reject)
+        root.addWidget(close_btn)
+
+    @staticmethod
+    def _add_rank(root, title: str, rows: list, keys: tuple, headers: tuple) -> None:
+        root.addWidget(QLabel(title))
+        table = QTableWidget(len(rows), len(headers))
+        table.setHorizontalHeaderLabels(list(headers))
+        table.horizontalHeader().setStretchLastSection(True)
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        table.setSelectionBehavior(QTableWidget.SelectRows)
+        for i, r in enumerate(rows):
+            for c, k in enumerate(keys):
+                table.setItem(i, c, QTableWidgetItem(str(r.get(k, ""))))
+        root.addWidget(table)
+
+
+class ApkGroupDialog(QDialog):
+    """M5：APK 组管理。组增删改 + 组内 APK 增删（组存在预设旁的
+    apk_groups.json，复用预设的存储与损坏隔离口径）。"""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("管理 APK 组")
+        self.resize(560, 420)
+        root = QVBoxLayout(self)
+        root.addWidget(QLabel("组（一键加一组时整组加进 APK 列表）："))
+        self.group_list = QListWidget()
+        self.group_list.currentTextChanged.connect(self._refresh_members)
+        root.addWidget(self.group_list, 1)
+        row = QHBoxLayout()
+        self.new_edit = QLineEdit()
+        self.new_edit.setPlaceholderText("新组名，如“门店标配 6 件套”")
+        row.addWidget(self.new_edit, 1)
+        new_btn = QPushButton("新建组")
+        new_btn.clicked.connect(self._create_group)
+        row.addWidget(new_btn)
+        rename_btn = QPushButton("改名")
+        rename_btn.clicked.connect(self._rename_group)
+        row.addWidget(rename_btn)
+        del_btn = QPushButton("删除组")
+        del_btn.clicked.connect(self._delete_group)
+        row.addWidget(del_btn)
+        root.addLayout(row)
+        root.addWidget(QLabel("组内 APK："))
+        self.member_list = QListWidget()
+        root.addWidget(self.member_list, 1)
+        mrow = QHBoxLayout()
+        add_btn = QPushButton("添加 APK…")
+        add_btn.clicked.connect(self._add_member)
+        mrow.addWidget(add_btn)
+        rm_btn = QPushButton("从组里移除")
+        rm_btn.clicked.connect(self._remove_member)
+        mrow.addWidget(rm_btn)
+        mrow.addStretch()
+        root.addLayout(mrow)
+        self._refresh_groups()
+        close_btn = QDialogButtonBox(QDialogButtonBox.Close)
+        close_btn.rejected.connect(self.reject)
+        root.addWidget(close_btn)
+
+    def _refresh_groups(self) -> None:
+        from . import v6_compat as _v6
+        cur = self._selected_group()
+        self.group_list.clear()
+        for n in _v6.list_apk_groups():
+            self.group_list.addItem(n)
+        if cur:
+            items = self.group_list.findItems(cur, Qt.MatchExactly)
+            if items:
+                self.group_list.setCurrentItem(items[0])
+        elif self.group_list.count():
+            self.group_list.setCurrentRow(0)
+        self._refresh_members()
+
+    def _selected_group(self) -> str:
+        item = self.group_list.currentItem()
+        return item.text() if item is not None else ""
+
+    def _refresh_members(self) -> None:
+        from . import v6_compat as _v6
+        self.member_list.clear()
+        group = self._selected_group()
+        if not group:
+            return
+        for r in _v6.resolve_group_files(group):
+            mark = "" if r.get("found") else " ⚠ 文件已移走"
+            item = QListWidgetItem(r["path"] + mark)
+            if not r.get("found"):
+                item.setForeground(Qt.red)
+            self.member_list.addItem(item)
+
+    def _create_group(self) -> None:
+        from . import v6_compat as _v6
+        name = self.new_edit.text().strip()
+        if not name:
+            return
+        if not _v6.create_apk_group(name):
+            QMessageBox.information(self, "新建组", f"组“{name}”已存在。")
+            return
+        self.new_edit.clear()
+        self._refresh_groups()
+
+    def _rename_group(self) -> None:
+        from . import v6_compat as _v6
+        old = self._selected_group()
+        if not old:
+            return
+        new, ok = QInputDialog.getText(self, "组改名", f"把“{old}”改成：", text=old)
+        if not ok or not new.strip():
+            return
+        if not _v6.rename_apk_group(old, new.strip()):
+            QMessageBox.information(self, "改名", "改名失败：新名为空或已被占用。")
+            return
+        self._refresh_groups()
+
+    def _delete_group(self) -> None:
+        from . import v6_compat as _v6
+        name = self._selected_group()
+        if not name:
+            return
+        if QMessageBox.question(
+                self, "删除组", f"删除组“{name}”吗？组内 APK 文件不会被删除。",
+                QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+            return
+        _v6.delete_apk_group(name)
+        self._refresh_groups()
+
+    def _add_member(self) -> None:
+        from . import v6_compat as _v6
+        group = self._selected_group()
+        if not group:
+            QMessageBox.information(self, "添加 APK", "请先选一个组。")
+            return
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "添加 APK 到组", "", "APK 文件 (*.apk *.apks *.xapk *.apkm)")
+        for p in paths:
+            _v6.add_apk_to_group(group, p)
+        self._refresh_members()
+
+    def _remove_member(self) -> None:
+        from . import v6_compat as _v6
+        group = self._selected_group()
+        item = self.member_list.currentItem()
+        if not group or item is None:
+            return
+        path = item.text().split(" ⚠ ")[0]
+        _v6.remove_apk_from_group(group, path)
+        self._refresh_members()
+
+
+class ResumeDialog(QDialog):
+    """M1：断网续跑确认。续跑前重新做设备匹配与预检：设备不在标灰、
+    APK 挪走标红，确认后才跑；只续跑没跑完的（已完成的 0 重跑）。
+
+    rows: [{"key","label","device_ok","apk_ok"}]；label 如“小米 14 × 微信 8.0.55”。
+    runnable_keys() 返回可续跑任务的 key 列表。
+    """
+
+    def __init__(self, parent=None, pending: int = 0,
+                 rows: list | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("上次的任务没跑完")
+        self.setMinimumWidth(560)
+        self._rows = list(rows or [])
+        root = QVBoxLayout(self)
+        runnable = sum(1 for r in self._rows
+                       if r.get("device_ok") and r.get("apk_ok"))
+        lbl = QLabel(f"上次有 {pending} 个任务没跑完，要不要继续？"
+                     f"其中 {runnable} 个现在能跑（设备在、APK 在），"
+                     "其余的设备不在或 APK 已移走，这次不跑。")
+        lbl.setWordWrap(True)
+        root.addWidget(lbl)
+        table = QTableWidget(len(self._rows), 3)
+        table.setHorizontalHeaderLabels(["任务", "设备", "APK"])
+        table.horizontalHeader().setStretchLastSection(True)
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        table.setSelectionBehavior(QTableWidget.SelectRows)
+        for i, r in enumerate(self._rows):
+            dev = QLabel(r.get("device_label", ""))
+            apk = QLabel(r.get("apk_label", ""))
+            if not r.get("device_ok"):
+                dev.setText(dev.text() + "（设备不在）")
+                dev.setStyleSheet("color: #8A8A8A;")
+            if not r.get("apk_ok"):
+                apk.setText(apk.text() + "（APK 已移走）")
+                apk.setStyleSheet("color: #D1242F;")
+            table.setCellWidget(i, 0, QLabel(r.get("label", "")))
+            table.setCellWidget(i, 1, dev)
+            table.setCellWidget(i, 2, apk)
+        root.addWidget(table)
+        buttons = QDialogButtonBox()
+        self.resume_btn = buttons.addButton(
+            f"续跑可跑的 {runnable} 个", QDialogButtonBox.AcceptRole)
+        self.resume_btn.clicked.connect(self.accept)
+        self.resume_btn.setEnabled(runnable > 0)
+        cancel_btn = buttons.addButton("这次不跑", QDialogButtonBox.RejectRole)
+        cancel_btn.clicked.connect(self.reject)
+        root.addWidget(buttons)
+
+    def runnable_keys(self) -> list[str]:
+        return [r["key"] for r in self._rows
+                if r.get("device_ok") and r.get("apk_ok")]

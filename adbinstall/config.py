@@ -71,6 +71,16 @@ class Settings:
     # v4 新增（核心缺口代理）
     theme_mode: str = "light"  # M10：follow_system/light/dark，默认 light 保持 v3 行为
     track_devices_enabled: bool = False  # M9：插拔自动刷新，默认关闭
+    # v5 新增
+    auto_retry_failed: bool = True  # M4：超时/瞬断类失败自动重跑一次，默认开
+    timeout_multiplier: float = 1.0  # M5：超时倍率 0.5×–2×，默认 1×
+    ftp_scan_ports: list[int] = field(default_factory=lambda: [2121, 21])  # M6
+    wifi_reconnect_enabled: bool = True  # M10：WiFi 断线自动重连，默认开
+    log_retention_days: int = 30  # S3：日志按天滚动保留天数，默认 30 天
+    # v6 新增
+    concurrency_mode: str = "manual"  # M8：并发自动/手动（auto/manual），默认手动
+    precheck_mode: str = "warn"  # S2：预检“拦截/只提示”（block/warn），默认只提示
+    check_update_on_startup: bool = True  # v6 新 P2-16：启动时检查更新，默认开
 
     def clamp(self) -> None:
         def _int(v, default):
@@ -93,6 +103,59 @@ class Settings:
             self.ftp_speed_limit_mbps = 0.0
         self.scan_cache_ttl_seconds = max(60, min(3600, _int(self.scan_cache_ttl_seconds, 600)))
         self.history_retention_days = max(1, min(365, _int(self.history_retention_days, 90)))
+        # v5 M4/M5/M6/M10/S3：布尔归一、倍率与端口列表校验。
+        def _bool(v, default):
+            if isinstance(v, str):
+                return v.strip().lower() in ("1", "true", "yes", "on")
+            return bool(v) if v is not None else default
+        self.auto_retry_failed = _bool(self.auto_retry_failed, True)
+        self.wifi_reconnect_enabled = _bool(self.wifi_reconnect_enabled, True)
+        self.check_update_on_startup = _bool(self.check_update_on_startup, True)
+        try:
+            self.timeout_multiplier = max(
+                0.5, min(2.0, float(self.timeout_multiplier)))
+        except (TypeError, ValueError):
+            self.timeout_multiplier = 1.0
+        self.log_retention_days = max(1, min(365, _int(self.log_retention_days, 30)))
+        # M6：端口列表只留 1–65535 的整数，去重保序；全非法/为空时回落默认。
+        # v6 G-12（新 P2-20）：float 与 bool 显式拒绝并记 warning——
+        # 2121.5 静默截成 2121、True 变成端口 1 都是“以为填对了其实没对”。
+        # 字符串数字（如 "2121"）仍接受（对话框输入走字符串）。
+        ports: list[int] = []
+        try:
+            raw_ports = list(self.ftp_scan_ports or [])
+        except TypeError:
+            raw_ports = []
+        for p in raw_ports:
+            if isinstance(p, bool):
+                log.warning("扫描端口 %r 是布尔值，已忽略（端口应为 1–65535 的整数）", p)
+                continue
+            if isinstance(p, float):
+                log.warning("扫描端口 %r 是浮点数，已忽略（端口应为 1–65535 的整数，"
+                            "不做静默截断）", p)
+                continue
+            try:
+                n = int(p)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= n <= 65535 and n not in ports:
+                ports.append(n)
+        self.ftp_scan_ports = ports or [2121, 21]
+        # v6 新 P2-19：端口数无上限，但超 5 个时提示——扫描耗时随端口数
+        # 线性增长（主机数 × 端口数 × 超时 / 线程数），填 50 个端口全网段
+        # 扫下来要 100 秒以上；提示只警告，不硬拦（不改用户已存的配置）。
+        if len(self.ftp_scan_ports) > 5:
+            log.warning("扫描端口共 %d 个（超过 5 个），扫描耗时随端口数线性增长，"
+                        "建议只保留常用的几个端口", len(self.ftp_scan_ports))
+        # v6 M8/S2：新开关只认两档，非法值回落默认（手动 / 只提示）。
+        if str(self.concurrency_mode or "").strip().lower() not in ("auto", "manual"):
+            self.concurrency_mode = "manual"
+        else:
+            self.concurrency_mode = str(self.concurrency_mode).strip().lower()
+        if str(self.precheck_mode or "").strip().lower() not in ("block", "warn"):
+            self.precheck_mode = "warn"
+        else:
+            self.precheck_mode = str(self.precheck_mode).strip().lower()
         if self.install_mode not in ("ADB", "FTP"):
             self.install_mode = "ADB"
         if self.theme not in ("Light", "Dark"):

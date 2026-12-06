@@ -282,10 +282,14 @@ def scan_subnet_thread(network_text: str, port: int,
                        workers: int = 64, tcp_timeout: float = 0.5,
                        adb_devices: list | None = None,
                        cache_path: "Path | str | None" = None,
-                       cache_ttl_seconds: int = 600) -> None:
+                       cache_ttl_seconds: int = 600,
+                       ports: tuple[int, ...] | list[int] | None = None) -> None:
     """调核心扫描器（P1-1：走 scan_with_cache，不再全扫）。
 
-    缓存文件落盘到设置目录（与 Qt 同一目录、同一文件名
+    v6 M6：ports 为扫描端口列表（唯一来源是设置里的 ftp_scan_ports，
+    调用方用 ftp.scanner.get_default_scan_ports(settings) 取）；传了
+    ports 就用它，不传时按旧口径由 port 推导（port, 21），保持旧调用方
+    与旧测试可用。缓存文件落盘到设置目录（与 Qt 同一目录、同一文件名
     ftp_scan_cache.json，见 scan_cache_path）；第二次扫描先回传缓存里
     已确认的设备，再全扫补新设备。缓存绝不代替全扫。
     回调全部翻译成 queue 事件（与原来 scan_subnet 版事件形状一致）。
@@ -317,10 +321,15 @@ def scan_subnet_thread(network_text: str, port: int,
                      "elapsed": time.monotonic() - started})
 
     try:
-        ports = (port, 21) if port != 21 else (21,)
+        if ports is not None:
+            scan_ports = tuple(int(p) for p in ports)
+        elif isinstance(port, (list, tuple)):
+            scan_ports = tuple(int(p) for p in port)
+        else:
+            scan_ports = (port, 21) if port != 21 else (21,)
         cache = scan_cache(cache_path=cache_path,
                            ttl_seconds=cache_ttl_seconds)
-        scan_with_cache(network_text, cache, ports=ports, workers=workers,
+        scan_with_cache(network_text, cache, ports=scan_ports, workers=workers,
                         tcp_timeout=tcp_timeout, cancel_event=cancel,
                         on_result=_on_result, on_progress=_on_progress,
                         adb_devices=adb_devices)
@@ -469,11 +478,27 @@ def tk_state_path(settings_path: Path | None = None) -> Path:
 
 
 def load_tk_state(settings_path: Path | None = None) -> dict:
+    """读 Tk 专属状态。文件损坏时按核心同款口径隔离为
+    tk_state.corrupt.<时间戳>.json（毫秒 + 随机后缀），并返回 {}，
+    不静默丢掉旧文件（P2-19）。文件不存在返回 {}，不隔离。"""
     path = tk_state_path(settings_path)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+        if not isinstance(data, dict):
+            raise ValueError("tk_state.json 顶层不是对象")
+        return data
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        stamp = (time.strftime("%Y%m%d_%H%M%S")
+                 + f"_{int(time.time() * 1000) % 1000:03d}_{time.time_ns() % 0xFFFF:04x}")
+        corrupt = path.with_name(f"tk_state.corrupt.{stamp}.json")
+        try:
+            path.replace(corrupt)
+        except OSError:
+            corrupt = None
+        log.warning("tk_state.json 损坏（%s），已隔离为 %s 并恢复空状态",
+                    exc, corrupt)
         return {}
 
 
@@ -647,9 +672,12 @@ def build_run_record(summary, tasks, preset_name: str = "") -> dict:
 #     与展示回落使用，HistoryStore 只过滤密码类字段）。
 #   - 字段脏到无法解析的记录（ended_at 非数字等）跳过并记 warning，不阻断
 #     其余记录；迁移不因单条脏记录失败。
-#   - 迁移完成后 tk_state.json 改名 tk_state.json.bak（已存在则加时间戳后缀），
-#     不删除。改名后文件即消失，下次启动无旧数据可迁——迁移天然幂等；
-#     即使旧文件被恢复回来再迁一次，去重规则也会阻止重复导入。
+#   - 迁移完成后：tk_state.json 里若还有 Tk 专属键（如
+#     dont_show_ftp_warning），只把已迁走的 presets/history 分支清掉，
+#     原文件留着继续用，不改名；专属键一个不剩时才把整个文件改名
+#     tk_state.json.bak（已存在则加时间戳后缀），不删除。改名后文件即
+#     消失，下次启动无旧数据可迁——迁移天然幂等；即使旧文件被恢复回来
+#     再迁一次，去重规则也会阻止重复导入。
 #   - tk_state.json 里没有 presets/history 分支（或都为空）时不做任何事，
 #     不改名——文件里剩下的 Tk 专属状态（如 dont_show_ftp_warning）继续用。
 # ---------------------------------------------------------------------------
@@ -767,10 +795,25 @@ def migrate_legacy_tk_state(settings_path: Path | None = None,
         except Exception as exc:  # noqa: BLE001 - 单条失败不阻断其余
             log.warning("迁移预设 %s 失败，已跳过：%s", name, exc)
             summary["skipped_presets"].append(name)
-    existing_keys = {(round(float(r.get("started_at", 0) or 0), 2),
-                      round(float(r.get("ended_at", 0) or 0), 2),
-                      r.get("mode"))
-                     for r in hstore.list_runs() if isinstance(r, dict)}
+    try:
+        _existing_runs = hstore.list_runs()
+    except Exception as exc:  # noqa: BLE001 - 核心历史脏记录导致
+        # list_runs() 本身抛错时（见 v5-audit P2-24），去重信息拿不到也
+        # 不阻断迁移：按空去重集继续，单条仍以 _legacy_history_to_core 校验。
+        log.warning("读核心历史去重时失败（%s），按无已有记录继续迁移", exc)
+        _existing_runs = []
+    existing_keys = set()
+    for r in _existing_runs:
+        if not isinstance(r, dict):
+            continue
+        try:
+            existing_keys.add((round(float(r.get("started_at", 0) or 0), 2),
+                               round(float(r.get("ended_at", 0) or 0), 2),
+                               r.get("mode")))
+        except (TypeError, ValueError):
+            # P2-19：核心历史里有脏时间戳记录时跳过该条，不炸掉整个迁移。
+            log.warning("核心历史里有脏时间戳记录，迁移去重时已跳过：%r", r)
+            continue
     for rec in legacy_history:
         if not isinstance(rec, dict):
             summary["skipped_history"] += 1
@@ -793,6 +836,24 @@ def migrate_legacy_tk_state(settings_path: Path | None = None,
             continue
         existing_keys.add(key)
         summary["migrated_history"] += 1
+    # P2-19：迁移只迁走 presets/history 两个分支，Tk 专属键（如
+    # dont_show_ftp_warning、wifi_auto_reconnect）必须保留在原文件里，
+    # 不能整个 tk_state.json 改名 .bak 就丢掉。还有专属键时只把已迁走的
+    # 分支清掉、原文件留着（下次启动无旧数据可迁，天然幂等）；专属键
+    # 一个不剩时才按旧规则改名 .bak。
+    remaining = {k: v for k, v in raw.items()
+                 if k not in ("presets", "history")}
+    if remaining:
+        try:
+            save_tk_state(remaining, settings_path)
+        except Exception as exc:  # noqa: BLE001 - 写回失败只记日志
+            log.warning("迁移后 Tk 专属键写回失败：%s", exc)
+        log.info("Tk 旧状态迁移完成：预设迁入 %d 个、跳过 %d 个，历史迁入 %d 条、"
+                 "跳过 %d 条；Tk 专属键 %s 已保留在 tk_state.json，未改名",
+                 summary["migrated_presets"], len(summary["skipped_presets"]),
+                 summary["migrated_history"], summary["skipped_history"],
+                 sorted(remaining))
+        return summary
     bak = state_path.with_name(state_path.name + ".bak")
     if bak.exists():
         stamp = time.strftime("%Y%m%d_%H%M%S")
@@ -929,6 +990,166 @@ def storage_precheck_thread(adb_path: str | None, devices, apks,
         problems, by_device = [], {}
     event_q.put({"kind": "storage_precheck_done", "problems": problems,
                  "by_device": by_device})
+
+
+# ---------------------------------------------------------------------------
+# v5：FTP 扫描端口解析 / 签名冲突检查 / 失败日志打包 / 设备电量空间抓取 /
+# WiFi 自动重连 —— 只调核心（核心未落地时按各函数说明降级，绝不静默
+# 编造结果；界面侧按返回值决定提示与按钮状态）。
+# ---------------------------------------------------------------------------
+def parse_ftp_scan_ports(text, default=(2121, 21)) -> list[int]:
+    """v5 M6：设置里的扫描端口列表（逗号分隔，如 "2121, 21, 2122"）。
+
+    每项须为 1–65535 的整数，重复项去重保序；空串回落默认端口。
+    不合法时抛 ValueError（文案直接给界面弹框用）。纯函数，可直接测试。"""
+    if text is None or not str(text).strip():
+        return list(default)
+    ports: list[int] = []
+    for part in str(text).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            port = int(part)
+        except ValueError:
+            raise ValueError(f"端口“{part}”不是数字，应在 1–65535 之间")
+        if not 1 <= port <= 65535:
+            raise ValueError(f"端口 {port} 超出范围，应在 1–65535 之间")
+        if port not in ports:
+            ports.append(port)
+    if not ports:
+        return list(default)
+    return ports
+
+
+def check_signature_conflicts(apks) -> list[str]:
+    """v5 S1：装前同包签名冲突检查。优先调核心 check_signature_conflicts
+    （核心侧落地位置未定，按 install_engine → apk.signature →
+    core.export 的顺序找）；核心未提供时用已解析的 ApkInfo 字段
+    （package_name + signature_sha256）做最小可用检查：同一包名签
+    名不一致、或同包同版本不同路径疑似重复时各给一条警告文案。
+    返回警告文案列表（空表示无冲突），只警告、不硬拦。"""
+    for mod in ("adbinstall.core.install_engine", "adbinstall.apk.signature",
+                "adbinstall.core.export"):
+        fn = _optional(mod, "check_signature_conflicts")
+        if fn is not None:
+            try:
+                return list(fn(apks) or [])
+            except Exception as exc:  # noqa: BLE001 - 核心检查失败时走本地比对
+                log.warning("核心 check_signature_conflicts 调用失败：%s", exc)
+                break
+    # 核心未落地时的最小可用比对（只用已解析字段，不重新解析 APK）。
+    by_package: dict[str, dict] = {}
+    for apk in (apks or []):
+        pkg = getattr(apk, "package_name", None)
+        if not pkg:
+            continue
+        entry = by_package.setdefault(pkg, {"sigs": {}, "paths": {}})
+        sig = getattr(apk, "signature_sha256", None)
+        if sig:
+            entry["sigs"].setdefault(sig, []).append(apk)
+        ver = getattr(apk, "version_code", None)
+        entry["paths"].setdefault(ver, set()).add(getattr(apk, "path", ""))
+    warnings: list[str] = []
+    for pkg, entry in by_package.items():
+        if len(entry["sigs"]) > 1:
+            warnings.append(
+                f"包 {pkg}：签名不一致（{len(entry['sigs'])} 个不同签名），"
+                "可能是不同渠道的包，混装会冲突；确认后才继续安装。")
+        for ver, paths in entry["paths"].items():
+            if len(paths) > 1:
+                warnings.append(
+                    f"包 {pkg}（版本码 {ver}）：疑似重复，{len(paths)} 个不同路径"
+                    "的文件同时在列表里，请确认保留哪一个。")
+    return warnings
+
+
+def build_failure_log_zip(failed_tasks, devices, settings_snapshot,
+                          log_text, out_dir) -> str | None:
+    """v5 M9：调核心 core/export.build_failure_log_zip 打包失败日志，
+    返回 zip 路径（str）。核心未提供该函数时返回 None（界面提示核心
+    未提供打包能力，不自己另写一份打包逻辑与核心版分叉）。"""
+    fn = _optional("adbinstall.core.export", "build_failure_log_zip")
+    if fn is None:
+        log.warning("核心 build_failure_log_zip 未提供，无法打包失败日志")
+        return None
+    try:
+        return str(fn(failed_tasks, devices, settings_snapshot, log_text,
+                      out_dir))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("核心 build_failure_log_zip 调用失败：%s", exc)
+        return None
+
+
+def fetch_device_extras_thread(manager, devices,
+                               event_q: "queue.Queue[dict]") -> None:
+    """v5 M3：后台线程调核心 DeviceManager.get_device_extras()，给在线
+    的 ADB 设备补电量/剩余空间/Android 版本（写回 device 字段）。
+    单台 5 秒超时、查不到放行（核心保证）；完成后发
+    {"kind": "device_extras"}，界面重绘设备列表即可。"""
+    if manager is None:
+        return
+    get_extras = getattr(manager, "get_device_extras", None)
+    if get_extras is None:
+        return
+
+    def _work():
+        try:
+            from concurrent.futures import ThreadPoolExecutor
+
+            online = [d for d in (devices or [])
+                      if getattr(d, "is_online", False)]
+            if not online:
+                return
+
+            def _one(dev):
+                try:
+                    get_extras(dev)
+                except Exception as exc:  # noqa: BLE001 - 单台失败不卡列表
+                    log.debug("取 %s 电量/空间失败：%s", dev.id, exc)
+
+            with ThreadPoolExecutor(
+                    max_workers=min(4, len(online))) as ex:
+                list(ex.map(_one, online))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("取设备电量/空间失败：%s", exc)
+        finally:
+            event_q.put({"kind": "device_extras"})
+
+    threading.Thread(target=_work, daemon=True).start()
+
+
+def make_wifi_reconnect_manager(connect_fn, event_q: "queue.Queue[dict]",
+                                enabled: bool = True):
+    """v5 M10：建核心 WifiReconnectManager。connect_fn(device) -> bool
+    由调用方提供（同步连接，成功返 True）；重连成功/放弃时经事件队
+    列发 {"kind": "wifi_reconnected"/"wifi_reconnect_gave_up",
+    "device": device}，界面在主线程处理。核心未落地时返回 None
+    （不断线重连，但不报错、不拦启动）。"""
+    cls = _optional("adbinstall.core.wifi_reconnect",
+                    "WifiReconnectManager")
+    if cls is None:
+        log.debug("核心 WifiReconnectManager 未提供，WiFi 自动重连不可用")
+        return None
+
+    def _on_reconnected(device):
+        try:
+            event_q.put({"kind": "wifi_reconnected", "device": device})
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_gave_up(device):
+        try:
+            event_q.put({"kind": "wifi_reconnect_gave_up", "device": device})
+        except Exception:  # noqa: BLE001
+            pass
+
+    try:
+        return cls(connect_fn, on_reconnected=_on_reconnected,
+                   on_gave_up=_on_gave_up, enabled=enabled)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("创建 WifiReconnectManager 失败：%s", exc)
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -1264,17 +1485,518 @@ def export_results_html(tasks, path: Path) -> Path:
     return Path(export_html(tasks, path))
 
 
+# ---------------------------------------------------------------------------
+# v6：断网/断电续跑快照（M1）、APK 组（M5）、仪表盘（M6）、扫描去重（M7）、
+# 设备上下线历史（S4/S5）、预设/历史导出导入（S5）、自检摘要（P2-16）
+#
+# 核心层若已提供同名函数（core/resume.py、core/apk_groups.py、
+# core/dashboard.py、core/scan_dedup.py、core/device_history.py、
+# core/bundle.py::preview_bundle），优先调核心；未提供时用本模块的
+# 最小可用实现（只读写 history.json / presets.json 旁的同名文件，
+# 格式与功能策划报告 v6-features.md §2.1 的约定一致），不静默编造结果。
+# ---------------------------------------------------------------------------
+RESUME_SNAPSHOT_PATH: Path | None = None
+APK_GROUPS_PATH: Path | None = None
+
+
+def _core_fn(mod: str, name: str):
+    return _optional(mod, name)
+
+
+def resume_snapshot_path(settings_path: Path | None = None) -> Path:
+    """续跑快照文件：history.json 同目录的 resume_snapshot.json。"""
+    if RESUME_SNAPSHOT_PATH is not None:
+        return Path(RESUME_SNAPSHOT_PATH)
+    if settings_path:
+        return Path(settings_path).parent / "resume_snapshot.json"
+    from ..config import default_settings_dir
+
+    return default_settings_dir() / "resume_snapshot.json"
+
+
+def build_resume_snapshot(devices, apks, mode: str) -> dict:
+    """一次运行的任务快照：设备×APK 的任务清单，全部 pending；
+    只含设备 id / APK 路径与包名，不含密码。
+
+    格式与核心 core/resume.py::build_snapshot 一致（任务用 state 键、
+    device_label、key、attempts；顶层 created_at/options），这样核心的
+    pending_count / mark_task_done / load_snapshot 都能直接读 Tk 写出的
+    快照，不再各说各话。
+    """
+    from datetime import datetime
+
+    tasks = []
+    for d in (devices or []):
+        for a in (apks or []):
+            did = getattr(d, "id", "")
+            apath = getattr(a, "path", "")
+            tasks.append({"key": f"{did}|{apath}",
+                          "device_id": did,
+                          "device_label": getattr(d, "display_name", "") or did,
+                          "apk_path": apath,
+                          "package": getattr(a, "package_name", "") or "",
+                          "mode": str(mode or "").lower() or "adb",
+                          "state": "pending",
+                          "attempts": 0})
+    return {"version": 1,
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "options": {"mode": str(mode or "")},
+            "tasks": tasks}
+
+
+def save_resume_snapshot(snapshot: dict, settings_path: Path | None = None) -> Path:
+    fn = _core_fn("adbinstall.core.resume", "save_snapshot")
+    if fn is not None:
+        try:
+            return Path(fn(resume_snapshot_path(settings_path), snapshot))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("核心 save_snapshot 调用失败，改走本地写盘：%s", exc)
+    path = resume_snapshot_path(settings_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2),
+                   encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
+def load_resume_snapshot(settings_path: Path | None = None) -> dict | None:
+    fn = _core_fn("adbinstall.core.resume", "load_snapshot")
+    if fn is not None:
+        try:
+            return fn(resume_snapshot_path(settings_path))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("核心 load_snapshot 调用失败，改走本地读盘：%s", exc)
+    path = resume_snapshot_path(settings_path)
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def pending_count(snapshot: dict | None) -> int:
+    if not isinstance(snapshot, dict):
+        return 0
+    fn = _core_fn("adbinstall.core.resume", "pending_count")
+    if fn is not None:
+        try:
+            return int(fn(snapshot))
+        except Exception:  # noqa: BLE001
+            pass
+    # 本地回退：与核心同口径，只数 state == "pending"；老快照没有 state
+    # 键时按 status 认（"pending" 算未完成，其余不算）。
+    n = 0
+    for t in (snapshot.get("tasks") or []):
+        if not isinstance(t, dict):
+            continue
+        state = t.get("state", t.get("status"))
+        if state == "pending":
+            n += 1
+    return n
+
+
+def mark_resume_task_done(snapshot: dict, device_id: str, apk_path: str) -> dict:
+    """把快照里匹配的任务标 done（设备 id + APK 路径双匹配）。
+
+    写 state 键（与核心 core/resume.py 同口径）；status 键也同步写，
+    兼容 v6 之前写出的老快照读法。
+    """
+    for t in (snapshot.get("tasks") or []):
+        if isinstance(t, dict) and t.get("device_id") == device_id \
+                and t.get("apk_path") == apk_path:
+            t["state"] = "done"
+            t["status"] = "done"
+    return snapshot
+
+
+def clear_resume_snapshot(settings_path: Path | None = None) -> None:
+    try:
+        resume_snapshot_path(settings_path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+# -- APK 组（M5）：apk_groups.json，存 presets.json 旁边 -------------------
+def apk_groups_path(settings_path: Path | None = None) -> Path:
+    if APK_GROUPS_PATH is not None:
+        return Path(APK_GROUPS_PATH)
+    if settings_path:
+        return Path(settings_path).parent / "apk_groups.json"
+    from ..config import default_settings_dir
+
+    return default_settings_dir() / "apk_groups.json"
+
+
+def _read_apk_groups(settings_path: Path | None = None) -> list[dict]:
+    path = apk_groups_path(settings_path)
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    groups = data.get("groups") if isinstance(data, dict) else None
+    if not isinstance(groups, list):
+        return []
+    out = []
+    for g in groups:
+        if isinstance(g, dict) and g.get("name"):
+            apks = [a for a in (g.get("apks") or [])
+                    if isinstance(a, dict) and a.get("path")]
+            out.append({"name": str(g["name"]), "apks": apks})
+    return out
+
+
+def _write_apk_groups(groups: list[dict], settings_path: Path | None = None) -> None:
+    path = apk_groups_path(settings_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"groups": groups}, ensure_ascii=False, indent=2),
+                   encoding="utf-8")
+    tmp.replace(path)
+
+
+def list_apk_groups(settings_path: Path | None = None) -> list[dict]:
+    """返回 [{"name": str, "apks": [{"path", "package"}]}]。"""
+    return _read_apk_groups(settings_path)
+
+
+def create_apk_group(name: str, apks, settings_path: Path | None = None) -> dict:
+    name = str(name or "").strip()
+    if not name:
+        raise ValueError("分组名不能为空")
+    groups = _read_apk_groups(settings_path)
+    if any(g["name"] == name for g in groups):
+        raise ValueError(f"分组“{name}”已存在")
+    group = {"name": name,
+             "apks": [{"path": str(a.get("path", "")), "package": str(a.get("package", "") or "")}
+                      for a in (apks or []) if isinstance(a, dict) and a.get("path")]}
+    groups.append(group)
+    _write_apk_groups(groups, settings_path)
+    return group
+
+
+def delete_apk_group(name: str, settings_path: Path | None = None) -> bool:
+    groups = _read_apk_groups(settings_path)
+    kept = [g for g in groups if g["name"] != name]
+    if len(kept) == len(groups):
+        return False
+    _write_apk_groups(kept, settings_path)
+    return True
+
+
+def rename_apk_group(old: str, new: str, settings_path: Path | None = None) -> bool:
+    new = str(new or "").strip()
+    if not new:
+        return False
+    groups = _read_apk_groups(settings_path)
+    if any(g["name"] == new for g in groups):
+        return False
+    for g in groups:
+        if g["name"] == old:
+            g["name"] = new
+            _write_apk_groups(groups, settings_path)
+            return True
+    return False
+
+
+def resolve_apk_group_files(group: dict, search_dirs=None) -> list[dict]:
+    """组内 APK 逐项核对文件在不在：返回 [{"path", "package", "found"}]。
+
+    search_dirs 备用：path 找不到时按包名在这些目录里找同名文件
+    （组内 APK 按包名匹配，文件换了文件夹也能找到）；找不到则 found=False。
+    """
+    out = []
+    for a in ((group or {}).get("apks") or []):
+        path = str(a.get("path", ""))
+        package = str(a.get("package", "") or "")
+        found = bool(path) and Path(path).is_file()
+        if not found and package and search_dirs:
+            for d in search_dirs:
+                try:
+                    for cand in Path(d).rglob("*.apk"):
+                        if cand.is_file() and cand.name == Path(path).name:
+                            path = str(cand)
+                            found = True
+                            break
+                except OSError:
+                    continue
+                if found:
+                    break
+        out.append({"path": path, "package": package, "found": found})
+    return out
+
+
+# -- 仪表盘（M6）：只读 history.json 做聚合 ---------------------------------
+def compute_dashboard_stats(runs=None, settings_path: Path | None = None) -> dict:
+    """返回 {"total_installs", "success_rate", "top_apks", "top_devices",
+    "daily_30d"}。runs 为 None 时读核心 history.json。"""
+    fn = _core_fn("adbinstall.core.dashboard", "compute_stats")
+    if runs is None:
+        try:
+            runs = list_history(10000, settings_path)
+        except Exception:  # noqa: BLE001
+            runs = []
+    if fn is not None:
+        try:
+            return dict(fn(runs))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("核心 compute_stats 调用失败，改走本地聚合：%s", exc)
+    from collections import Counter
+    from datetime import date, timedelta
+
+    total = 0
+    success = 0
+    apk_counter: Counter = Counter()
+    dev_counter: Counter = Counter()
+    by_day: dict[str, dict] = {}
+    today = date.today()
+    for i in range(30):
+        d = (today - timedelta(days=i)).isoformat()
+        by_day[d] = {"date": d, "total": 0, "success": 0}
+    for rec in (runs or []):
+        if not isinstance(rec, dict):
+            continue
+        total += int(rec.get("total") or 0)
+        success += int(rec.get("success") or 0)
+        for t in (rec.get("tasks") or []):
+            if not isinstance(t, dict):
+                continue
+            pkg = t.get("package") or Path(str(t.get("apk_path") or "")).name
+            if pkg:
+                apk_counter[pkg] += 1
+            dev = t.get("device_name") or t.get("device_id") or ""
+            if dev:
+                dev_counter[dev] += 1
+        try:
+            day = date.fromtimestamp(float(rec.get("ended_at") or 0)).isoformat()
+        except (TypeError, ValueError, OSError, OverflowError):
+            continue
+        if day in by_day:
+            by_day[day]["total"] += int(rec.get("total") or 0)
+            by_day[day]["success"] += int(rec.get("success") or 0)
+    rate = round(100.0 * success / total, 1) if total else 0.0
+    return {
+        "total_installs": total,
+        "success_rate": rate,
+        "top_apks": [{"name": n, "count": c} for n, c in apk_counter.most_common(5)],
+        "top_devices": [{"name": n, "count": c} for n, c in dev_counter.most_common(5)],
+        "daily_30d": [by_day[d] for d in sorted(by_day)],
+    }
+
+
+# -- 扫描去重（M7）：指纹一致才合并 -------------------------------------------
+def scan_merge_key(result) -> tuple | None:
+    """双 IP 合并的指纹：banner + 是否需认证 + 已关联的 ADB 设备 id。
+
+    banner 为空且未关联到已知设备时返回 None（指纹不确定，不合并，
+    宁可两行，不可错并）。核心 scan_dedup.merge_scan_results 落地后
+    仍以本指纹为准做 Tk 侧合并（核心函数签名与 Tk 的逐条事件流不匹配，
+    逐条合并在界面层做更直接）。
+    """
+    banner = str(getattr(result, "banner", "") or "").strip()
+    matched = getattr(result, "matched_device_id", None) or ""
+    if not banner and not matched:
+        return None
+    return (banner, bool(getattr(result, "auth_required", False)), str(matched))
+
+
+def scan_results_merge(a, b) -> bool:
+    """两条扫描结果能否合并成一行：指纹一致且非空。"""
+    ka, kb = scan_merge_key(a), scan_merge_key(b)
+    return ka is not None and ka == kb
+
+
+# -- 设备上下线历史（S4/S5）：存在 tk_state.json 里 ---------------------------
+def record_device_event(settings_path: Path | None, device_id: str,
+                        event: str) -> None:
+    """记一台设备一次上下线（event 为 "online"/"offline"），只留最近 20 条。"""
+    fn = _core_fn("adbinstall.core.device_history", "record_event")
+    if fn is not None:
+        try:
+            fn(settings_path, device_id, event)
+            return
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        state = load_tk_state(settings_path)
+    except Exception:  # noqa: BLE001
+        return
+    hist = state.get("device_history") or {}
+    if not isinstance(hist, dict):
+        hist = {}
+    events = [e for e in (hist.get(device_id) or []) if isinstance(e, dict)]
+    events.append({"ts": time.time(), "event": event})
+    hist[device_id] = events[-20:]
+    state["device_history"] = hist
+    save_tk_state(state, settings_path)
+
+
+def recent_device_events(settings_path: Path | None, device_id: str,
+                         limit: int = 10) -> list[dict]:
+    fn = _core_fn("adbinstall.core.device_history", "recent_events")
+    if fn is not None:
+        try:
+            return list(fn(settings_path, device_id, limit=limit))
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        state = load_tk_state(settings_path)
+    except Exception:  # noqa: BLE001
+        return []
+    hist = state.get("device_history") or {}
+    events = [e for e in (hist.get(device_id) or []) if isinstance(e, dict)]
+    return events[-limit:]
+
+
+def is_device_unstable(settings_path: Path | None, device_id: str) -> bool:
+    """最近 10 次事件里掉线 ≥4 次即“连接不稳定”（与核心同口径）。"""
+    fn = _core_fn("adbinstall.core.device_history", "is_unstable")
+    if fn is not None:
+        try:
+            return bool(fn(settings_path, device_id))
+        except Exception:  # noqa: BLE001
+            pass
+    # 本地回退：与核心同口径，最近 10 次事件里掉线 ≥4 次即“连接不稳定”。
+    events = recent_device_events(settings_path, device_id, limit=10)
+    return sum(1 for e in events if e.get("event") == "offline") >= 4
+
+
+# -- 预设/历史导出导入（S5）：调核心 bundle.py --------------------------------
+def export_bundle_file(path, settings_path: Path | None = None,
+                       settings=None) -> Path:
+    from ..core.bundle import export_bundle
+
+    return Path(export_bundle(path, presets=preset_store(settings_path),
+                              history_runs=list_history(10000, settings_path),
+                              settings=settings))
+
+
+def preview_bundle_file(path) -> dict:
+    """导入前预览：返回 {"presets": [名...], "history_runs": int,
+    "errors": [...]}。文件损坏/格式不对时抛 ValueError（调用方弹框报错）。"""
+    fn = _core_fn("adbinstall.core.bundle", "preview_bundle")
+    if fn is not None:
+        try:
+            return dict(fn(path))
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(str(exc)) from exc
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"导入文件损坏：不是有效的 JSON（{exc}），请确认文件是"
+                         " ADB 批量安装工具导出的预设/历史文件") from exc
+    if not isinstance(raw, dict) or raw.get("format") != "adb-installer-bundle":
+        raise ValueError("导入文件损坏：不是 ADB 批量安装工具的预设/历史导出文件"
+                         "（format 字段不对），请重新导出后再试")
+    presets = raw.get("presets", {})
+    history = raw.get("history", [])
+    errors = []
+    if not isinstance(presets, dict):
+        errors.append("presets 字段不是对象")
+        presets = {}
+    if not isinstance(history, list):
+        errors.append("history 字段不是数组")
+        history = []
+    return {"presets": sorted(str(k) for k in presets),
+            "history_runs": len(history), "errors": errors}
+
+
+def import_bundle_file(path, settings_path: Path | None = None) -> dict:
+    from ..core.bundle import import_bundle
+
+    return dict(import_bundle(path, preset_store=preset_store(settings_path),
+                              history_store=history_store(settings_path)))
+
+
+# -- 历史备注（S8）--------------------------------------------------------------
+def update_history_note(record: dict, note: str,
+                        settings_path: Path | None = None) -> bool:
+    """给一条历史记录写备注（按 started_at+ended_at+mode 定位），返回是否写上。"""
+    store = history_store(settings_path)
+    want = (record.get("started_at"), record.get("ended_at"), record.get("mode"))
+    for r in store._runs:
+        if (r.get("started_at"), r.get("ended_at"), r.get("mode")) == want:
+            r["note"] = str(note or "")
+            store._save()
+            return True
+    return False
+
+
+# -- 自检摘要（P2-16）：CI 工作流 + 版本号三处一致 ------------------------------
+def self_check_summary(app_root=None, settings_store=None) -> list[dict]:
+    """返回 [{"name", "ok", "detail"}]：adb、CI 工作流文件、版本号三处一致、
+    设置文件是否损坏。版本号三处以 scripts/bump_version.py 的口径为准
+    （__init__.py / assets/version_info.txt / adb_installer.spec）。"""
+    import re
+
+    root = Path(app_root) if app_root else APP_ROOT
+    checks: list[dict] = []
+    adb_path = None
+    try:
+        if settings_store is not None:
+            adb_path, _text = locate_adb(settings_store.load())
+        else:
+            from ..adb.locator import find_adb
+
+            adb_path = find_adb()
+    except Exception:  # noqa: BLE001
+        adb_path = None
+    checks.append({"name": "adb", "ok": adb_path is not None,
+                   "detail": f"已找到：{adb_path}" if adb_path else "未找到 adb"})
+    ci_path = root / ".github" / "workflows" / "ci.yml"
+    checks.append({"name": "CI 工作流", "ok": ci_path.is_file(),
+                   "detail": "存在（.github/workflows/ci.yml）" if ci_path.is_file()
+                             else "缺失：.github/workflows/ci.yml 不在仓库里"})
+    versions: dict[str, str | None] = {}
+    try:
+        text = (root / "adbinstall" / "__init__.py").read_text(encoding="utf-8")
+        m = re.search(r'__version__\s*=\s*"([^"]+)"', text)
+        versions["__init__.py"] = m.group(1) if m else None
+    except OSError:
+        versions["__init__.py"] = None
+    try:
+        text = (root / "assets" / "version_info.txt").read_text(encoding="utf-8")
+        found = set(re.findall(r"StringStruct\(u'FileVersion',\s*u'([^']+)'\)", text))
+        found |= set(re.findall(r"StringStruct\(u'ProductVersion',\s*u'([^']+)'\)", text))
+        versions["version_info.txt"] = found.pop() if len(found) == 1 else None
+    except OSError:
+        versions["version_info.txt"] = None
+    try:
+        text = (root / "adb_installer.spec").read_text(encoding="utf-8")
+        m = re.search(r"^# 版本：(\d+\.\d+\.\d+)", text, re.M)
+        versions["spec"] = m.group(1) if m else None
+    except OSError:
+        versions["spec"] = None
+    vals = set(versions.values())
+    ok = len(vals) == 1 and next(iter(vals)) is not None
+    checks.append({"name": "版本号三处一致", "ok": ok,
+                   "detail": f"一致：v{next(iter(vals))}" if ok
+                             else "不一致：" + "、".join(
+                                 f"{k}={v or '未找到'}" for k, v in versions.items())})
+    corrupt = getattr(settings_store, "corrupt_file", None) if settings_store else None
+    checks.append({"name": "设置文件", "ok": corrupt is None,
+                   "detail": "正常" if corrupt is None else f"已损坏，已恢复默认，旧文件在 {corrupt}"})
+    return checks
+
+
 __all__ = [
     "APP_ROOT", "EngineRunner", "Settings", "SettingsStore",
-    "build_options", "build_run_record", "connect_wifi_thread",
+    "build_failure_log_zip", "build_options", "build_run_record",
+    "check_signature_conflicts", "connect_wifi_thread",
     "core_missing_summary", "delete_history_entry", "delete_preset",
     "discover_mdns_thread", "disconnect_wifi_thread", "export_results_csv",
-    "export_results_html",
+    "export_results_html", "fetch_device_extras_thread",
     "format_duration", "format_size", "history_store",
     "installed_versions_thread", "list_history", "list_preset_names",
     "load_ftp_endpoints", "load_preset", "load_tk_state", "local_subnet",
-    "locate_adb", "make_device_manager", "migrate_legacy_tk_state",
-    "pair_wifi_thread", "parse_apk_file", "parse_ip_port", "parse_subnet",
+    "locate_adb", "make_device_manager", "make_wifi_reconnect_manager",
+    "migrate_legacy_tk_state",
+    "pair_wifi_thread", "parse_apk_file", "parse_ftp_scan_ports",
+    "parse_ip_port", "parse_subnet",
     "precheck_problems", "preset_store", "probe_core", "prune_history",
     "record_history_run", "refresh_devices_thread", "resolve_preset",
     "save_ftp_endpoints", "save_preset", "save_preset_from_selection",
@@ -1283,6 +2005,15 @@ __all__ = [
     "storage_precheck_thread", "list_remote_dir", "list_remote_dir_thread",
     "tk_state_path", "translate_install_failure", "uninstall_thread",
     "verify_installed_thread",
+    # v6
+    "resume_snapshot_path", "build_resume_snapshot", "save_resume_snapshot",
+    "load_resume_snapshot", "pending_count", "mark_resume_task_done",
+    "clear_resume_snapshot", "apk_groups_path", "list_apk_groups",
+    "create_apk_group", "delete_apk_group", "rename_apk_group",
+    "resolve_apk_group_files", "compute_dashboard_stats", "scan_merge_key",
+    "scan_results_merge", "record_device_event", "recent_device_events",
+    "is_device_unstable", "export_bundle_file", "preview_bundle_file",
+    "import_bundle_file", "update_history_note", "self_check_summary",
 ]
 
 # 与架构文档约定不一致处（2026-11-29 按落地代码核对，核心不改，Tk 侧适配）：

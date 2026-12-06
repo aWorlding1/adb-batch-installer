@@ -134,3 +134,46 @@ def signature_sha256_from_zip(zf: zipfile.ZipFile) -> str | None:
         if fps:
             return fps[0]
     return None
+
+
+def check_signature_conflicts(apks) -> list[str]:
+    """v5 S1：装前同包签名不一致 + 来源去重检查（只警告、不硬拦）。
+
+    apks：ApkInfo 列表（用 package_name / version_code /
+    signature_sha256 / path 四个字段；签名未知（None）的不参与比较）。
+    返回警告文案列表（中文，无问题时为空）：
+    - 同一包名出现 2 种以上不同签名 -> “签名不一致，混装会冲突”；
+    - 同一包名 + 同版本码出现多个不同路径 -> “疑似重复，保留哪一个”。
+    同包同版本不同渠道是正常情况，所以这里只警告，调用方（UI/静默模式）
+    展示后由用户确认是否继续，核心绝不因此拦安装。
+    """
+    warnings: list[str] = []
+    by_package: dict[str, list] = {}
+    for apk in apks or []:
+        pkg = getattr(apk, "package_name", None)
+        if not pkg:
+            continue
+        by_package.setdefault(pkg, []).append(apk)
+    for pkg, items in by_package.items():
+        sigs = {getattr(a, "signature_sha256", None) for a in items}
+        sigs.discard(None)
+        if len(sigs) > 1:
+            names = "、".join(sorted({getattr(a, "file_name", "") or getattr(a, "path", "")
+                                     for a in items if getattr(a, "file_name", "") or getattr(a, "path", "")}))
+            warnings.append(
+                f"包名 {pkg} 有 {len(sigs)} 种不同签名（{names}），"
+                "可能是不同渠道的包，混装会签名冲突导致安装失败；"
+                "请确认只装其中一种签名来源后再继续")
+        by_version: dict[tuple, list] = {}
+        for a in items:
+            key = (getattr(a, "version_code", None),)
+            by_version.setdefault(key, []).append(a)
+        for (vc,), group in by_version.items():
+            paths = {getattr(a, "path", "") for a in group if getattr(a, "path", "")}
+            if len(paths) > 1:
+                ver = f"版本码 {vc}" if vc is not None else "版本未知"
+                warnings.append(
+                    f"包名 {pkg}（{ver}）有 {len(paths)} 个不同文件疑似重复："
+                    + "、".join(sorted(paths))
+                    + "；请确认保留哪一个，重复的会装两次")
+    return warnings

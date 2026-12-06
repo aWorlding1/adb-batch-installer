@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
-"""PyInstaller 打包配置（v4）。
+"""PyInstaller 打包配置（v6）。
+# 版本：6.1.0（与 adbinstall/__init__.py 的 __version__ 保持一致；
+# 改版用 scripts/bump_version.py，CI 里校验三处一致。）
 
 架构 §10.4 约定：
 - --onedir（文件夹版）优先：启动快、不解压、杀毒误报少、出问题能看 logs/。
@@ -13,10 +15,17 @@
 版本状态（2026-11-29）：
 - Linux 打包已在本机实际跑通（PyInstaller + PySide6 6.12，见 README
   “打包”一节），产物 dist/adb-installer/ 可用 offscreen 启动验证。
-- Windows 打包尚未在 Windows 打包机 / 干净 Windows 上实测过：
-  本 spec 里的 icon / version-file 只在 Windows 下生效，Linux 打包时
-  PyInstaller 会忽略它们（本 spec 已做条件判断，不报错）；在 Windows
-  打包机上跑通并在干净 Windows 上双击验证之前，不要当成已验证。
+  v6 在同一台本机上用 scripts/ci-local.py 重新跑了一次打包
+  （2026-11-29，见 README“打包”一节末尾的 v6 本地验证记录）：
+  打包成功、产物 `--help` 退出码 0，但 offscreen 15 秒冒烟未通过
+  （v6 M5 APK 组 UI 的源码问题，待核心实施者修好后重跑）。
+- Windows 打包由 GitHub Actions 工作流（.github/workflows/ci.yml）
+  在 windows-latest runner 上验证：每次 push / PR 自动跑打包 + --help
+  冒烟。工作流已加，首次运行在 GitHub 上（见 README“持续集成”一节）。
+  v6 新增 release job：打 v* tag 时自动出 Windows / Linux 两份便携版
+  ZIP 挂到 Release 上，首次打 tag 验证待进行（见 README“发版”一节）。
+- icon / version-file 只在 Windows 下生效，Linux 打包时 PyInstaller
+  会忽略它们（本 spec 已做条件判断，不报错）。
 
 用法（Windows 打包机上）：
     pip install pyinstaller PySide6
@@ -60,11 +69,15 @@ _ICON = str(_ICON_FILE) if (_IS_WINDOWS and _ICON_FILE.exists()) else None
 _VERSION_FILE = _HERE / "assets" / "version_info.txt"
 _VERSION = str(_VERSION_FILE) if (_IS_WINDOWS and _VERSION_FILE.exists()) else None
 
-# 显式 hiddenimports 全量清单（2026-11-29 按 adbinstall 树核对，共 49 个
-# 模块；v4 与 v3 的 .py 文件列表无差异）。collect_submodules 失效时的兜底；
-# v4 新增模块时同步补这里。test_smoke 是冒烟测试（只被 pytest 跑，运行时
-# 不 import），列在这里仅为“树是全的”不断言缺失；它 import 的 pytest 已
-# 在 excludes 里，分析时只会出一条缺失警告，不影响产物。
+# 显式 hiddenimports 全量清单（2026-12-06 按 adbinstall 树核对，共 59 个
+# 模块，含 v4 新增的 7 个：apk.bundletool、apk.details、apk.signature、
+# apk.splits、core.device_watcher、core.groups、core.system_theme；
+# 含 v5 新增的 2 个：core.bundle、core.wifi_reconnect；
+# 含 v6.1 新增的 1 个：paths（打包路径解析）。
+# collect_submodules 失效时的兜底；新增模块时同步补这里。test_smoke 是
+# 冒烟测试（只被 pytest 跑，运行时不 import），列在这里仅为“树是全的”
+# 不断言缺失；它 import 的 pytest 已在 excludes 里，分析时只会出一条
+# 缺失警告，不影响产物。
 _EXPLICIT_HIDDENIMPORTS = [
     "adbinstall",
     "adbinstall.__main__",
@@ -77,21 +90,30 @@ _EXPLICIT_HIDDENIMPORTS = [
     "adbinstall.adb.process",
     "adbinstall.apk",
     "adbinstall.apk.axml",
+    "adbinstall.apk.bundletool",
     "adbinstall.apk.cache",
+    "adbinstall.apk.details",
     "adbinstall.apk.parser",
     "adbinstall.apk.resources",
+    "adbinstall.apk.signature",
+    "adbinstall.apk.splits",
     "adbinstall.config",
     "adbinstall.core",
     "adbinstall.core.batch_engine",
+    "adbinstall.core.bundle",
     "adbinstall.core.cancel",
     "adbinstall.core.device_manager",
+    "adbinstall.core.device_watcher",
     "adbinstall.core.events",
     "adbinstall.core.export",
     "adbinstall.core.ftp_engine",
+    "adbinstall.core.groups",
     "adbinstall.core.history",
     "adbinstall.core.install_engine",
     "adbinstall.core.pairing",
     "adbinstall.core.presets",
+    "adbinstall.core.system_theme",
+    "adbinstall.core.wifi_reconnect",
     "adbinstall.errors",
     "adbinstall.ftp",
     "adbinstall.ftp.client",
@@ -100,6 +122,7 @@ _EXPLICIT_HIDDENIMPORTS = [
     "adbinstall.ftp.scanner",
     "adbinstall.logging_setup",
     "adbinstall.models",
+    "adbinstall.paths",
     "adbinstall.qt_app",
     "adbinstall.qt_app.apk_list_view",
     "adbinstall.qt_app.core_adapter",
@@ -122,8 +145,22 @@ a = Analysis(
     pathex=[str(_HERE)],
     binaries=[],
     datas=[
-        # README 跟着产物走，用户解压后第一眼就能看到。
+        # 注意：datas 里的文件会被收进产物 _internal/，用户解压后第一眼
+        # 看不到；README 仍需手工拷到产物根目录（见本文件头部的用法
+        # 说明与 README“打包”一节）。这里留着是为了让产物自带一份
+        # README 副本，不作为“用户第一眼能看到”的说明入口。
         (str(_HERE / "README.md"), "."),
+        # v6.1：QSS 样式文件必须打进包，否则打包后界面没有样式
+        # （theme.py 经 paths.resource_path 按 _MEIPASS 找；
+        # 之前没收，Linux 打包验证时样式是静默缺失的）。
+        # 目标路径与源码树一致：_internal/adbinstall/qt_app/styles/。
+        (str(_HERE / "adbinstall" / "qt_app" / "styles"), "adbinstall/qt_app/styles"),
+        # v6.1：版本号自检（v6_compat.ci_status）读的两个文件也打进来，
+        # 打包后自检的版本号部分能对上（CI 工作流文件本身不在安装包里，
+        # 自检里“CI 工作流在不在仓库”一项在安装版上仍显示不在，
+        # 那是开发期检查，不是安装版的 bug，见 打包说明.md）。
+        (str(_HERE / "assets" / "version_info.txt"), "assets"),
+        (str(_HERE / "adb_installer.spec"), "."),
         # platform-tools 空目录占位：PyInstaller 不收空目录，打包后在
         # dist 里手动建空目录即可（见本文件头部的用法说明）。
         # 绝不在此捆绑 adb.exe（许可与更新节奏独立，见 §10.4）。
@@ -133,11 +170,12 @@ a = Analysis(
         # 动态加载（tk_app/core_bridge.py 的 _OPTIONAL 探测表、
         # qt_app/core_adapter.py 的 _try_import），静态分析扫不到。
         # 两层保障，取并集：
-        # (1) collect_submodules 动态收集——v4 各 Must 落地新增模块时
+        # (1) collect_submodules 动态收集——v4/v5 各 Must 落地新增模块时
         #     自动带上（需上面 sys.path.insert，否则静默返回 []）；
-        # (2) _EXPLICIT_HIDDENIMPORTS 显式全量清单——2026-11-29 按
-        #     adbinstall 树核对（v4 与 v3 的 .py 文件列表无差异，共 49
-        #     个模块），collect 失效时兜底；新增模块时同步补这里。
+        # (2) _EXPLICIT_HIDDENIMPORTS 显式全量清单——2026-12-06 按
+        #     adbinstall 树核对（共 59 个模块，含 v4 新增的 7 个与 v5
+        #     新增的 core.bundle、core.wifi_reconnect、v6.1 新增的 paths），
+        #     collect 失效时兜底；新增模块时同步补这里。
         *sorted(set(collect_submodules("adbinstall")) | set(_EXPLICIT_HIDDENIMPORTS)),
     ],
     hookspath=[],

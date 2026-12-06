@@ -128,9 +128,9 @@ def test_m6_html_escapes_device_and_apk_names(tmp_path):
     assert "&lt;b&gt;oops&lt;/b&gt;" in text
 
 
-def test_m6_summary_rows_calibre_unverified_only_counts_total():
-    """聚合口径与 results_view.summary_rows 一致：UNVERIFIED 只计 total，
-    不计失败、不进缺包；SKIPPED 进缺包；失败设备排前面。"""
+def test_m6_summary_rows_unverified_counts_as_failed():
+    """v5 P1-7：聚合口径与 results_view.summary_rows 一致：UNVERIFIED 计入
+    失败并进缺包，同时单列 unverified；SKIPPED 进缺包；失败设备排前面。"""
     dev_ok = _dev("ok-1", "好的")
     dev_bad = _dev("bad-1", "坏的")
     tasks = [
@@ -144,7 +144,8 @@ def test_m6_summary_rows_calibre_unverified_only_counts_total():
     assert rows[1]["device_id"] == "ok-1"
     ok_row = rows[1]
     assert ok_row["total"] == 2 and ok_row["success"] == 1
-    assert ok_row["failed"] == 0 and ok_row["missing"] == []
+    assert ok_row["failed"] == 1 and ok_row["unverified"] == 1
+    assert ok_row["missing"] == ["b.apk"]
 
 
 def test_m6_html_empty_tasks(tmp_path):
@@ -412,16 +413,20 @@ def _split_summaries():
 
 
 def test_split_counts_merge_into_merged_summary():
+    # v6 G-10（新 P2-13）：合并只用任务终态重算，子引擎自报的 split 计数
+    # 不再采信——两个普通 APK 任务成功，split 计数为 0；旧断言
+    # split_success==2/split_failed==1/failed==1（无失败任务却计 1 次失败）
+    # 正是被修掉的多计 bug。
     adb_sum, ftp_sum = _split_summaries()
     batch = BatchEngine(_FakeSubEngine(adb_sum), _FakeSubEngine(ftp_sum))
     tasks = [_task(_dev("USB1"), _apk("a.apk"), InstallStatus.SUCCESS),
              _task(_dev("USB1"), _apk("b.apk"), InstallStatus.SUCCESS,
                    mode=InstallMode.FTP)]
     merged = batch.run(tasks)
-    assert merged.split_success == 2
-    assert merged.split_failed == 1
+    assert merged.split_success == 0
+    assert merged.split_failed == 0
     # 总数口径不变：分包已计入 success/failed，不重复加
-    assert merged.success == 2 and merged.failed == 1 and merged.pushed == 1
+    assert merged.success == 2 and merged.failed == 0 and merged.pushed == 0
     assert merged.total == 2
 
 
@@ -431,8 +436,8 @@ def test_split_counts_in_finished_engine_event():
     batch = BatchEngine(_FakeSubEngine(adb_sum), _FakeSubEngine(ftp_sum),
                         on_engine=lambda ev: seen.append(ev.summary))
     batch.run([_task(_dev("USB1"), _apk("a.apk"), InstallStatus.SUCCESS)])
-    assert seen and seen[0]["split_success"] == 2
-    assert seen[0]["split_failed"] == 1
+    assert seen and seen[0]["split_success"] == 0
+    assert seen[0]["split_failed"] == 0
 
 
 def test_cli_history_keeps_preset_name(tmp_path):

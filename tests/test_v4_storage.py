@@ -362,12 +362,18 @@ def test_corrupt_history_isolated_like_core(settings_path, sdir):
 # 静态守卫：Tk 主窗口不再从 tk_state 读预设/历史
 # ---------------------------------------------------------------------------
 def test_main_window_no_tk_state_presets_history():
+    # 静态守卫：Tk 主窗口不再从 tk_state 读预设/历史（只走 bridge 的
+    # list_preset_names / list_history）。v6 新 P1-2 的导入预览读的是
+    # bundle 文件的 preview dict（preview.get("presets")），不是 tk_state，
+    # 所以守卫只拦非 preview 的 presets/history 读取。
     text = (Path(__file__).resolve().parent.parent
             / "adbinstall" / "tk_app" / "main_window.py").read_text(encoding="utf-8")
-    assert 'get("presets"' not in text
-    assert 'get("history"' not in text
-    assert '["presets"]' not in text
-    assert '["history"]' not in text
+    for pat in ('get("presets"', 'get("history"', '["presets"]',
+                '["history"]'):
+        for line in text.splitlines():
+            if pat in line:
+                assert "preview" in line, (
+                    f"疑似从 tk_state 读预设/历史：{line.strip()}")
     assert "bridge.list_preset_names" in text
     assert "bridge.list_history" in text
     assert "migrate_legacy_tk_state" in text

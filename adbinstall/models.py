@@ -77,6 +77,9 @@ class DeviceInfo:
     # 从未在线为 0.0）；由 DeviceManager 维护，供设备卡片第二行展示。
     battery_level: int | None = None
     last_seen_at: float = 0.0
+    # v5 P1-11：刷新后消失的设备标 OFFLINE 保留，disconnected=True 表示
+    # “已断开”（USB 拔出也保留，选中不丢）；再次出现时由刷新清掉。
+    disconnected: bool = False
 
     @property
     def display_name(self) -> str:
@@ -109,6 +112,7 @@ class DeviceInfo:
             "free_space_bytes": self.free_space_bytes,
             "battery_level": self.battery_level,
             "last_seen_at": self.last_seen_at,
+            "disconnected": self.disconnected,
             "groups": list(self.groups),
         }
 
@@ -139,6 +143,7 @@ class DeviceInfo:
             free_space_bytes=data.get("free_space_bytes"),
             battery_level=data.get("battery_level"),
             last_seen_at=float(data.get("last_seen_at", 0) or 0),
+            disconnected=bool(data.get("disconnected", False)),
             groups=list(data.get("groups") or []),
         )
 
@@ -163,6 +168,10 @@ class ApkInfo:
     signature_sha256: str | None = None
     permissions: list[str] = field(default_factory=list)
     abis: list[str] = field(default_factory=list)
+    # v6 S10：文件 SHA-256（传错文件时能对上号；解析时算，见 apk/parser）
+    # 与渠道推断（文件名/签名推断，推断不出为 "未知渠道"，不猜）。
+    sha256: str | None = None
+    channel: str = "未知渠道"
     # M8：分包检测结果
     is_split: bool = False
     split_kind: str | None = None  # "apks" / "xapk" / "apkm" / "zip-splits"
@@ -243,6 +252,12 @@ class FtpScanResult:
     first_seen_at: float = field(default_factory=time.time)
     last_seen_at: float = field(default_factory=time.time)
     rtt_ms: float | None = None  # 探针往返耗时（TCP connect + banner），无则 None
+    # v6 M7：指纹合并后该设备全部 IP（未合并时为空列表，只含本行 host）；
+    # v6 S5：是否缓存里的已知设备（扫描时置顶展示用），以及换 IP 前的旧 IP
+    # （认出换 IP 的已知设备时填，供 UI 提示“IP 从 .101 变成了 .107”）。
+    ips: list[str] = field(default_factory=list)
+    known: bool = False
+    ip_changed_from: str = ""
 
     @property
     def key(self) -> str:

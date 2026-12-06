@@ -26,6 +26,57 @@ log = get_logger(__name__)
 
 ICON_MAX_BYTES = 512 * 1024  # P1-12：图标超过 512KB 不读进内存
 
+# v6 S10：渠道推断——只认文件名的明确渠道标记（不区分大小写），
+# 认不出写 "未知渠道"，绝不猜。顺序按特异性排（先长后短，避免
+# "应用宝" 这类短词误伤；"360" 只匹配带分隔符的写法如 "_360_"、
+# "360手机助手"，避免版本号里的 360 误命中）。
+_CHANNEL_TOKENS: list[tuple[str, tuple[str, ...]]] = [
+    ("官网", ("官网", "official")),
+    ("应用宝", ("应用宝", "yyb", "yingyongbao")),
+    ("华为应用市场", ("华为", "huawei", "appgallery")),
+    ("小米应用商店", ("小米", "xiaomi", "miui")),
+    ("OPPO 应用商店", ("oppo",)),
+    ("vivo 应用商店", ("vivo",)),
+    ("三星应用商店", ("三星", "samsung", "galaxy store")),
+    ("Google Play", ("google play", "playstore", "play store")),
+    ("豌豆荚", ("豌豆荚", "wandoujia")),
+    ("360 手机助手", ("360手机助手", "360助手")),
+    ("百度手机助手", ("百度", "baidu")),
+    ("酷安", ("酷安", "coolapk")),
+    ("APKPure", ("apkpure",)),
+    ("APKMirror", ("apkmirror",)),
+]
+
+
+def infer_channel(file_name: str, signature_sha256: str | None = None) -> str:
+    """v6 S10：从文件名推断 APK 渠道。
+
+    只认上表里的明确标记；文件名里没有任何标记时返回 "未知渠道"。
+    signature_sha256 目前不用（签名无法反推渠道），留参数位供以后扩展。
+    """
+    name = (file_name or "").lower()
+    for channel, tokens in _CHANNEL_TOKENS:
+        for token in tokens:
+            if token in name:
+                return channel
+    return "未知渠道"
+
+
+def _file_sha256(path: Path) -> str | None:
+    """v6 S10：流式算文件 SHA-256（1MB 分块，大文件不占内存）。失败返 None。"""
+    import hashlib
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(1024 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
+    except OSError:
+        return None
+    return h.hexdigest()
+
 
 def _coerce_int(value) -> int | None:
     """P1-12：versionCode/minSdk/targetSdk 接受字符串型数字（如 "33"）。"""
@@ -185,12 +236,21 @@ def parse_apk(path: str | Path) -> ApkInfo:
         apk.parse_status = ParseStatus.FAILED
         apk.parse_error = "文件不存在"
         return apk
+    # v6 S10：文件 SHA-256 与渠道推断——与解析结果无关，任何返回路径都带上
+    # （传错文件时能对上号；渠道只从文件名认，认不出写 "未知渠道"）。
+    apk.sha256 = _file_sha256(p)
+    apk.channel = infer_channel(p.name)
     # M8：先检测分包。分包的元数据读内层 base APK；外层没有 Manifest。
     split = detect_split(p)
     if split.is_split:
         apk.is_split = True
         apk.split_kind = split.kind
         apk.split_apks = split.split_apks
+        if split.corrupt:
+            # v5 P2-25：损坏的分包容器不走普通解析失败，直接说明容器损坏。
+            apk.parse_error = split.reason
+            apk.parse_status = ParseStatus.FAILED
+            return apk
         base_bytes = read_base_apk_bytes(p, split)
         if base_bytes is not None:
             try:

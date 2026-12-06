@@ -1,8 +1,9 @@
 """adb 进程封装：本包唯一允许 import subprocess 的地方。
 
 规则：参数一律列表传参；流式读 stdout/stderr（防管道死锁）；
-超时分级：通用 30s / 安装 300s / 配对 60s；
-取消先 terminate 再 kill（Windows 补 taskkill /T /F）；超时与取消分属不同异常。
+超时分级：通用 30s / 安装上限 600s（实际值见 adaptive_install_timeout）/
+配对 60s；取消先 terminate 再 kill（Windows 补 taskkill /T /F）；
+超时与取消分属不同异常。
 """
 from __future__ import annotations
 
@@ -18,7 +19,11 @@ from ..logging_setup import get_logger
 log = get_logger(__name__)
 
 TIMEOUT_GENERAL = 30.0
-TIMEOUT_INSTALL = 300.0
+# v5 M5：安装超时上限（不再是唯一值）。实际超时由
+# adb.installer.adaptive_install_timeout() 按 APK 大小/连接类型/倍率
+# 动态算出，绝不超过本值；小 APK 只等 60 秒左右，不再全批等 300 秒。
+TIMEOUT_INSTALL = 600.0
+TIMEOUT_INSTALL_CAP = TIMEOUT_INSTALL
 TIMEOUT_PAIR = 60.0
 TIMEOUT_CONNECT = 30.0
 

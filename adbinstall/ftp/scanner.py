@@ -29,12 +29,82 @@ from ..utils import parse_subnet
 log = get_logger(__name__)
 
 DEFAULT_PORTS = (2121, 21)
-KNOWN_FTP_PORTS = frozenset({21, 2121, 2122, 8021, 2120})
+# v5 M6：已知 FTP 端口 = 默认扫描端口（同一份列表，不再两处各写一份）。
+# 端点回落（ftp_engine.endpoint_for）与扫描共用 get_default_scan_ports()，
+# 自定义端口列表改一处，两处都生效。
+KNOWN_FTP_PORTS = frozenset(DEFAULT_PORTS)
 DEFAULT_WORKERS = 64
 DEFAULT_TCP_TIMEOUT = 0.5
 BANNER_TIMEOUT = 1.5
 FALLBACK_SUBNET = "192.168.101.0/24"
 DEFAULT_CACHE_TTL_SECONDS = 600  # M9：10 分钟
+# v6 新 P2-19：端口数超过该值即给耗时提示（不设硬上限）。
+SCAN_PORTS_WARN_COUNT = 5
+
+
+def estimate_scan_seconds(host_count: int, port_count: int,
+                          workers: int = DEFAULT_WORKERS,
+                          tcp_timeout: float = DEFAULT_TCP_TIMEOUT) -> float:
+    """v6 新 P2-19：扫描耗时估算（秒，最坏情况）。
+
+    估算式：主机数 × 端口数 × 单点超时 / 并发线程数。只用于给用户
+    “端口太多会很慢”的提示，不作精确计时。
+    """
+    hosts = max(0, int(host_count or 0))
+    ports = max(0, int(port_count or 0))
+    w = max(1, int(workers or 1))
+    return hosts * ports * max(0.0, float(tcp_timeout or 0.0)) / w
+
+
+def scan_ports_warning(ports, host_count: int = 254,
+                       workers: int = DEFAULT_WORKERS,
+                       tcp_timeout: float = DEFAULT_TCP_TIMEOUT) -> str | None:
+    """v6 新 P2-19：端口数超 5 个时返回耗时提示文案，否则返回 None。
+
+    供设置页/扫描开始时显示（核心只给文案，UI 侧决定放哪）。
+    """
+    n = len(list(ports or []))
+    if n <= SCAN_PORTS_WARN_COUNT:
+        return None
+    est = estimate_scan_seconds(host_count, n, workers, tcp_timeout)
+    return (f"扫描端口共 {n} 个，超过 {SCAN_PORTS_WARN_COUNT} 个："
+            f"最坏耗时约 {est:.0f} 秒（{host_count} 台主机 × {n} 端口），"
+            "建议只保留常用的几个端口")
+
+
+def get_default_scan_ports(settings=None) -> tuple[int, ...]:
+    """v5 M6：扫描端口列表的唯一来源——设置里的 ftp_scan_ports。
+
+    settings 为 None 时读 SettingsStore（失败回落 DEFAULT_PORTS）；
+    设置里端口全非法/为空时 Settings.clamp 已回落默认，这里再兜底一次。
+
+    v6 G-12（新 P2-20）：float 与 bool 显式拒绝并记 warning，
+    与 config.Settings.clamp 同款口径（不做 int() 静默截断）。
+    """
+    ports = None
+    if settings is not None:
+        ports = getattr(settings, "ftp_scan_ports", None)
+    else:
+        try:
+            from ..config import SettingsStore
+            ports = SettingsStore().load().ftp_scan_ports
+        except Exception:  # noqa: BLE001 - 设置读不到就用默认端口
+            ports = None
+    clean: list[int] = []
+    for p in (ports or []):
+        if isinstance(p, bool):
+            log.warning("扫描端口 %r 是布尔值，已忽略", p)
+            continue
+        if isinstance(p, float):
+            log.warning("扫描端口 %r 是浮点数，已忽略（不做静默截断）", p)
+            continue
+        try:
+            n = int(p)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= n <= 65535 and n not in clean:
+            clean.append(n)
+    return tuple(clean) if clean else DEFAULT_PORTS
 
 
 # ---------------------------------------------------------------------------
@@ -390,7 +460,60 @@ def _probe_host(host: str, ports: tuple[int, ...],
     return None
 
 
-def scan_subnet(subnet: str, ports: tuple[int, ...] = DEFAULT_PORTS,
+# ---------------------------------------------------------------------------
+# v6 M7/S5：扫描去重（指纹合并）与已知设备钉住
+# ---------------------------------------------------------------------------
+def _result_to_dict(result: FtpScanResult) -> dict:
+    return {
+        "host": result.host, "port": result.port, "banner": result.banner,
+        "auth_required": result.auth_required,
+        "matched_device_id": result.matched_device_id,
+        "first_seen_at": result.first_seen_at,
+        "last_seen_at": result.last_seen_at, "rtt_ms": result.rtt_ms,
+        "ips": list(result.ips or []),
+        "known": bool(result.known),
+        "ip_changed_from": result.ip_changed_from or "",
+    }
+
+
+def _dict_to_result(data: dict) -> FtpScanResult:
+    return FtpScanResult(
+        host=str(data.get("host") or ""),
+        port=int(data.get("port") or 2121),
+        banner=str(data.get("banner") or ""),
+        auth_required=bool(data.get("auth_required", False)),
+        matched_device_id=data.get("matched_device_id"),
+        first_seen_at=float(data.get("first_seen_at") or 0),
+        last_seen_at=float(data.get("last_seen_at") or 0),
+        rtt_ms=data.get("rtt_ms"),
+        ips=[str(ip) for ip in (data.get("ips") or [])],
+        known=bool(data.get("known", False)),
+        ip_changed_from=str(data.get("ip_changed") or {}).get("from", "")
+        if isinstance(data.get("ip_changed"), dict)
+        else str(data.get("ip_changed_from") or ""))
+
+
+def _merge_scan_results(results: list[FtpScanResult]) -> list[FtpScanResult]:
+    """v6 M7：对扫描结果做指纹合并（同设备双 IP 并成一行，保留 ips）。
+
+    指纹不一致/取不到时不合并，原样返回。合并是幂等的，多次调用结果不变。
+    """
+    from ..core.scan_dedup import merge_scan_results
+    merged = merge_scan_results([_result_to_dict(r) for r in results])
+    return [_dict_to_result(d) for d in merged]
+
+
+def _pin_known_results(results: list[FtpScanResult],
+                       known: list[FtpScanResult]) -> list[FtpScanResult]:
+    """v6 S5：缓存里的已知设备置顶并标 known，换 IP 的带 ip_changed 提示。"""
+    from ..core.scan_dedup import pin_known_devices
+    pinned = pin_known_devices(
+        [_result_to_dict(r) for r in results],
+        [_result_to_dict(r) for r in known])
+    return [_dict_to_result(d) for d in pinned]
+
+
+def scan_subnet(subnet: str, ports: tuple[int, ...] | None = None,
                 workers: int = DEFAULT_WORKERS, tcp_timeout: float = DEFAULT_TCP_TIMEOUT,
                 cancel_event: threading.Event | None = None,
                 on_result=None, on_progress=None,
@@ -399,11 +522,21 @@ def scan_subnet(subnet: str, ports: tuple[int, ...] = DEFAULT_PORTS,
                 ) -> list[FtpScanResult]:
     """扫描一个网段。on_result 批量回传（每攒 batch_size 条或 batch_interval 秒）。
 
+    ports 为 None 时读设置里的 ftp_scan_ports（v5 M6）。
     adb_devices：用于按 IP 关联 ADB 设备，显示型号；对不上写“未识别设备”
     （关联只在展示层，这里只填 matched_device_id）。
+    v6 M7：返回前按指纹合并（同设备双 IP 并成一行，ips 里两个 IP 都可见）。
+    v6 新 P2-19：端口数超 5 个时记一条耗时提示日志。
     """
+    if ports is None:
+        ports = get_default_scan_ports()
     warm_up_socket()  # M2 v4：线程池创建前在调用线程预热（Qt/Tk/CLI 同一路受益）
     hosts = parse_subnet(subnet)
+    # v6 新 P2-19：端口数超 5 个时记一条耗时提示日志。
+    warn = scan_ports_warning(ports, host_count=len(hosts),
+                              workers=workers, tcp_timeout=tcp_timeout)
+    if warn:
+        log.warning("%s", warn)
     own_ip = local_ip()
     hosts = [h for h in hosts if h != own_ip]  # 跳过本机 IP
     total = len(hosts)
@@ -460,11 +593,12 @@ def scan_subnet(subnet: str, ports: tuple[int, ...] = DEFAULT_PORTS,
     _flush(force=True)
     if on_progress:
         on_progress(scanned[0], total, len(results))
-    return results
+    # v6 M7：返回前按指纹合并（同设备双 IP 并成一行，ips 里两个 IP 都可见）。
+    return _merge_scan_results(results)
 
 
 def scan_with_cache(subnet: str, cache: ScanCache,
-                    ports: tuple[int, ...] = DEFAULT_PORTS,
+                    ports: tuple[int, ...] | None = None,
                     workers: int = DEFAULT_WORKERS,
                     tcp_timeout: float = DEFAULT_TCP_TIMEOUT,
                     cancel_event: threading.Event | None = None,
@@ -476,10 +610,16 @@ def scan_with_cache(subnet: str, cache: ScanCache,
     阶段 1：并发探缓存条目（TTL 内），确认的立即经 on_result 回传；
     阶段 2：始终全扫一次（缓存绝不能代替全扫），新设备实时追加。
     返回去重后的全部结果，并把结果写回缓存。
+    ports 为 None 时读设置里的 ftp_scan_ports（v5 M6）。
 
     P2-16：阶段一逐条确认、每条之间检查取消标志；取消时立即返回已确认
     的部分结果（已确认的不丢），不再等全部缓存条目探完，也不再进阶段二。
+
+    v6 M7/S5：返回前按指纹合并（双 IP 并成一行），再把缓存里的已知设备
+    置顶标 known；换 IP 被认出的设备带 ip_changed_from（供 UI 提示）。
     """
+    if ports is None:
+        ports = get_default_scan_ports()
     warm_up_socket()  # M2 v4：线程池创建前在调用线程预热
     cached = cache.get_fresh()
     confirmed: list[FtpScanResult] = []
@@ -546,6 +686,11 @@ def scan_with_cache(subnet: str, cache: ScanCache,
     for r in full:
         merged[r.key] = r
     results = list(merged.values())
+    # v6 M7/S5：指纹合并已在 scan_subnet（阶段二）内做过；这里再对
+    # 阶段一确认结果与阶段二结果一起合并一次（同设备两 IP 各走一段时），
+    # 然后把缓存里的已知设备置顶标 known（换 IP 的带 ip_changed_from）。
+    results = _merge_scan_results(results)
+    results = _pin_known_results(results, cached)
     cache.put_many(results)
     cache.prune()
     return results

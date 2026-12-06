@@ -11,7 +11,9 @@
 """
 from __future__ import annotations
 
+import logging
 import re
+import threading
 import time
 from pathlib import Path
 
@@ -25,26 +27,163 @@ from PySide6.QtWidgets import (
 
 from . import core_adapter as core
 from . import theme
+from . import v6_compat
 from .apk_list_view import ApkListPanel
 from .device_view import DevicePanel
 from .dialogs import (
-    FtpDeviceDialog, FtpFirstUseDialog, GroupAssignDialog, HistoryDialog,
-    PresetApplyDialog, RenameDialog, SettingsDialog, WifiDialog,
+    AboutDialog, ApkGroupDialog, DashboardDialog, FtpDeviceDialog,
+    FtpFirstUseDialog, GroupAssignDialog, HistoryDialog,
+    PresetApplyDialog, RenameDialog, ResumeDialog, SettingsDialog, WifiDialog,
 )
 from .error_translation import translate
 from .results_view import ResultsPanel
 from .workers import (
     CallbackBridge, DeviceRefreshWorker, DisconnectWorker, FolderScanWorker,
     FtpProbeWorker, FtpScanWorker, InstallRunner, InstalledVersionWorker,
-    PairWorker, WifiConnectWorker, _BaseWorker, run_in_thread,
+    PairWorker, StoragePrecheckWorker, UpdateCheckWorker, WifiConnectWorker,
+    _BaseWorker, run_in_thread,
 )
+
+log = logging.getLogger(__name__)
 
 ADB_CARD = "通过 ADB 直接安装，装完即用；需要设备开启 USB 调试 / 无线调试。"
 FTP_CARD = "把 APK 传到设备上，设备收到后需在 MT 管理器里手动点安装；不需要 ADB 调试，适合 ADB 连不上、装不上的设备。"
 SCAN_EMPTY = (
-    "没有发现开了 FTP 的设备（已扫 {subnet}:{port}，用时 {elapsed:.0f} 秒）。\n"
+    "没有发现开了 FTP 的设备（已扫 {subnet}，端口 {ports}，用时 {elapsed:.0f} 秒）。\n"
     "请检查：① 手机和电脑在同一个 WiFi 吗？② MT 管理器里的 FTP 服务开了吗？\n"
-    "③ 端口是 {port} 吗？如果不是，改一下端口再扫。")
+    "③ 端口对吗？如果不是，在“高级设置 → FTP 扫描端口”里改了再扫。")
+
+
+from PySide6.QtCore import Signal as _Signal
+
+
+class _FallbackWifiReconnectManager:
+    """M10 后备实现：核心 core/wifi_reconnect.py 未落地时顶上，
+    与任务书给定的核心签名一致——
+    WifiReconnectManager(connect_fn, on_reconnected=None, on_gave_up=None,
+    enabled=True, delays=(30, 60, 120), max_attempts=5)；
+    方法 device_offline(device) / device_online(device) /
+    device_disconnected_manually(device) / stop()。
+
+    语义：掉线后按 delays 退避重试（用完一轮后重复最后一档），最多
+    max_attempts 次；连上调 on_reconnected，5 次都失败调 on_gave_up
+    并停手；手动断开的设备记入 _manual，不再追；device_online 取消
+    待重试。核心落地后主窗口自动改用核心版，本类即可删除。
+    """
+
+    def __init__(self, connect_fn, on_reconnected=None, on_gave_up=None,
+                 enabled=True, delays=(30, 60, 120), max_attempts=5):
+        self.connect_fn = connect_fn
+        self.on_reconnected = on_reconnected
+        self.on_gave_up = on_gave_up
+        self.enabled = bool(enabled)
+        self.delays = tuple(delays) or (30,)
+        self.max_attempts = max(1, int(max_attempts))
+        self._pending: dict[str, dict] = {}
+        self._manual: set[str] = set()
+        self._lock = threading.Lock()
+        self._stopped = False
+
+    @staticmethod
+    def _key(device) -> str:
+        if isinstance(device, dict):
+            return str(device.get("id") or device.get("key") or "")
+        return str(getattr(device, "id", "") or "")
+
+    def device_offline(self, device) -> None:
+        key = self._key(device)
+        if not key or not self.enabled or self._stopped:
+            return
+        with self._lock:
+            if key in self._manual or key in self._pending:
+                return
+            self._pending[key] = {"device": device, "attempt": 0,
+                                  "timer": None}
+        self._schedule(key)
+
+    def _schedule(self, key: str) -> None:
+        with self._lock:
+            entry = self._pending.get(key)
+            if entry is None or self._stopped:
+                return
+            delay = self.delays[min(entry["attempt"], len(self.delays) - 1)]
+            timer = threading.Timer(delay, self._attempt, args=(key,))
+            timer.daemon = True
+            entry["timer"] = timer
+        timer.start()
+
+    def _attempt(self, key: str) -> None:
+        with self._lock:
+            entry = self._pending.get(key)
+            if entry is None or self._stopped:
+                return
+            device = entry["device"]
+            attempt = entry["attempt"] + 1
+            entry["attempt"] = attempt
+        ok = False
+        try:
+            ok = bool(self.connect_fn(device))
+        except Exception:
+            ok = False
+        if ok:
+            with self._lock:
+                self._pending.pop(key, None)
+            if self.on_reconnected is not None:
+                try:
+                    self.on_reconnected(device)
+                except Exception:
+                    pass
+            return
+        if attempt >= self.max_attempts:
+            with self._lock:
+                self._pending.pop(key, None)
+            if self.on_gave_up is not None:
+                try:
+                    self.on_gave_up(device)
+                except Exception:
+                    pass
+            return
+        self._schedule(key)
+
+    def _cancel_pending(self, key: str) -> None:
+        with self._lock:
+            entry = self._pending.pop(key, None)
+        if entry is not None and entry.get("timer") is not None:
+            try:
+                entry["timer"].cancel()
+            except Exception:
+                pass
+
+    def device_online(self, device) -> None:
+        key = self._key(device)
+        self._cancel_pending(key)
+        with self._lock:
+            self._manual.discard(key)
+
+    def device_disconnected_manually(self, device) -> None:
+        key = self._key(device)
+        self._cancel_pending(key)
+        if key:
+            with self._lock:
+                self._manual.add(key)
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stopped = True
+            entries = list(self._pending.values())
+            self._pending.clear()
+        for entry in entries:
+            if entry.get("timer") is not None:
+                try:
+                    entry["timer"].cancel()
+                except Exception:
+                    pass
+
+
+# M10：核心版优先，未落地用本地后备（同签名，行为一致）。
+_CoreWifiReconnectManager = core.load_wifi_reconnect_manager()
+WifiReconnectManager = (_CoreWifiReconnectManager
+                        or _FallbackWifiReconnectManager)
 
 
 from PySide6.QtCore import Signal as _Signal
@@ -66,6 +205,9 @@ class _AdbCheckWorker(_BaseWorker):
 class MainWindow(QMainWindow):
     # M9：插拔监听在后台线程回调，用排队信号回主线程刷新设备列表。
     devices_changed = _Signal()
+    # M10：WiFi 自动重连在后台线程回调，用排队信号回主线程提示/刷新。
+    wifi_reconnected = _Signal(object)   # 设备对象
+    wifi_gave_up = _Signal(object)       # 设备对象
 
     def __init__(self) -> None:
         super().__init__()
@@ -87,6 +229,20 @@ class MainWindow(QMainWindow):
         self._paused = False
         self._close_pending = False
         self._closed = False  # 关闭已接受后为 True：滞后投递的引擎/任务事件一律丢弃
+        # M8：_defer_close 超 30 秒后的强制关闭出口（见 _on_close_wait_timeout）
+        self._force_close = False
+        self._close_timer: QTimer | None = None
+        # P1-11：运行中收到的插拔事件不丢，记下来跑完补刷
+        self._pending_refresh = False
+        # M10：监听快照上一份（{device_id: state}），用于判断哪台 WiFi 掉线
+        self._watcher_snapshot: dict[str, str] = {}
+        self._wifi_reconnect = None  # M10：WiFi 自动重连管理器（_build_ui 后建）
+        self._precheck_worker = None  # P2-23：后台存储预检 worker
+        self._precheck_thread = None
+        self._pending_start = None  # P2-23：等预检结果的那一批 (devices, apks)
+        self._update_worker = None  # S10：启动时更新检查 worker
+        self._update_thread = None
+        self._last_effective_theme = "light"  # P1-5：轮询定时器比对用
         self._run_tasks: list = []       # InstallTask（核心模型或兜底 dataclass）
         self._task_rows: dict[str, dict] = {}
         self._started_at: float = 0.0
@@ -130,12 +286,29 @@ class MainWindow(QMainWindow):
         self._update_steps()
         self._check_adb_async()
         self.devices_changed.connect(self._on_devices_changed)
+        self.wifi_reconnected.connect(self._on_wifi_reconnected)
+        self.wifi_gave_up.connect(self._on_wifi_gave_up)
+        self._wifi_reconnect = self._make_wifi_reconnect_manager()
         self._sync_device_watcher()
+        # P1-5：跟随系统主题的真跟随机制——1 秒轮询一次系统主题，变了才重应用
+        self._theme_poll_timer = QTimer(self)
+        self._theme_poll_timer.setInterval(1000)
+        self._theme_poll_timer.timeout.connect(self._poll_system_theme)
+        self._theme_poll_timer.start()
+        # S10：启动 2 秒后在后台查一次 GitHub Releases，有新版只提示不下载
+        QTimer.singleShot(2000, self._check_update_startup)
         QTimer.singleShot(300, self._refresh_devices)
         QTimer.singleShot(600, self._check_corrupt_settings)
+        # M1：启动 1.5 秒后查断网续跑快照（有未完成任务才弹提示，不拦启动）
+        self._resume_snapshot = None  # 本次启动读到的快照（续跑完即清）
+        QTimer.singleShot(1500, self._check_resume_snapshot)
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
+        # P1-9：“关于”入口（菜单；设置里的入口在 SettingsDialog）。
+        help_menu = self.menuBar().addMenu("帮助")
+        about_act = help_menu.addAction("关于…")
+        about_act.triggered.connect(self._open_about)
         central = QWidget()
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
@@ -198,6 +371,17 @@ class MainWindow(QMainWindow):
         self.history_btn = QPushButton("安装历史")
         self.history_btn.clicked.connect(self._open_history)
         preset_l.addWidget(self.history_btn)
+        # 新 P1-2：预设页导出/导入预设（调核心 bundle）；M6：统计仪表盘入口。
+        self.export_presets_btn = QPushButton("导出预设")
+        self.export_presets_btn.clicked.connect(self._on_export_presets)
+        preset_l.addWidget(self.export_presets_btn)
+        self.import_presets_btn = QPushButton("导入预设")
+        self.import_presets_btn.clicked.connect(self._on_import_presets)
+        preset_l.addWidget(self.import_presets_btn)
+        self.dashboard_btn = QPushButton("统计")
+        self.dashboard_btn.setToolTip("统计仪表盘：累计安装、成功率、常用 APK/设备排行、近 30 天曲线")
+        self.dashboard_btn.clicked.connect(self._open_dashboard)
+        preset_l.addWidget(self.dashboard_btn)
         # S6：首页“重跑上次”——上次的设备+APK+选项原样恢复，缺失标灰/标红，确认后直接跑
         self.rerun_last_btn = QPushButton("重跑上次")
         self.rerun_last_btn.clicked.connect(self._on_rerun_last)
@@ -241,6 +425,9 @@ class MainWindow(QMainWindow):
         self.start_reason = QLabel("")
         self.start_reason.setObjectName("hintLabel")
         self.start_reason.setWordWrap(True)
+        # S6：预检问题里 bundletool 下载链接要可点（富文本 + 外链可点）。
+        self.start_reason.setTextFormat(Qt.RichText)
+        self.start_reason.setOpenExternalLinks(True)
         exec_l.addWidget(self.start_reason)
         # 进行中进度行（平时隐藏）
         self.progress_row = QWidget()
@@ -282,6 +469,8 @@ class MainWindow(QMainWindow):
         self.results_panel.retry_one_requested.connect(self._on_retry_one)
         self.results_panel.switch_to_ftp_requested.connect(self._on_switch_to_ftp)
         self.results_panel.export_requested.connect(self._on_export)
+        # M9：结果页“打包失败日志”按钮
+        self.results_panel.pack_failure_log_requested.connect(self._on_pack_failure_log)
         root.addWidget(self.results_panel, 1)
 
         # ---- 拖拽遮罩 ----
@@ -309,6 +498,9 @@ class MainWindow(QMainWindow):
         self.device_panel.disconnect_requested.connect(self._on_disconnect_device)
         self.apk_panel.add_files_requested.connect(self._add_apk_files)
         self.apk_panel.add_folder_requested.connect(self._add_apk_folder)
+        # M5：APK 组——“添加一组”/“管理组…”（组存在预设旁的 apk_groups.json）。
+        self.apk_panel.add_group_requested.connect(self._on_add_apk_group)
+        self.apk_panel.manage_groups_requested.connect(self._open_apk_groups)
         self.apk_panel.selection_changed.connect(self._on_selection_changed)
         self.apk_panel.duplicate_noticed.connect(
             lambda msg: self.apk_panel.set_status(msg))
@@ -393,6 +585,20 @@ class MainWindow(QMainWindow):
         eff = self._effective_theme()
         theme.apply_theme(QApplication.instance(), eff, self)
         self.theme_btn.setText("🌙 深色" if eff == "light" else "☀️ 浅色")
+        self._last_effective_theme = eff
+
+    def _poll_system_theme(self) -> None:
+        """P1-5：跟随系统主题的真跟随机制——1 秒查一次系统主题，变了才重应用。
+
+        只在 theme_mode == follow_system 时生效；手动浅色/深色下系统切
+        主题不该动应用。检测顺序见 qt_app/theme.py 的优先级注释（核心
+        系统检测优先，Qt 调色板只作回落）。"""
+        if str(core.settings.get("theme_mode", "light") or "light").strip().lower() \
+                != "follow_system":
+            return
+        eff = theme.effective_theme("follow_system", QApplication.instance())
+        if eff != self._last_effective_theme:
+            self._apply_effective_theme()
 
     def _toggle_theme(self) -> None:
         cur = str(core.settings.get("theme", "light"))
@@ -417,10 +623,17 @@ class MainWindow(QMainWindow):
                 from ..core.device_watcher import DeviceWatcher
                 adb_path = find_adb() or self.adb_path
                 if not adb_path:
+                    # P2-6：监听启动时 adb 缺失不能静默 return——写日志并
+                    # 提示用户（设置里开着监听却实际未监听是最容易误解的状态）。
+                    log.warning("设备插拔监听未启动：找不到 adb（设置里开着插拔监听）")
+                    self.bridge.on_log_event(
+                        "设备插拔监听未启动：找不到 adb，请安装 platform-tools "
+                        "或点右上角“ADB 路径…”选择 adb", "warning")
+                    self.statusBar().showMessage("插拔监听未启动：找不到 adb")
                     return
                 self._device_watcher = DeviceWatcher(
                     adb_path,
-                    on_change=lambda _snap: self.devices_changed.emit(),
+                    on_change=lambda snap: self._on_watcher_snapshot(snap),
                     on_error=lambda msg: self.results_panel.add_log_line(
                         f"设备监听：{msg}"))
                 self._device_watcher.start()
@@ -434,11 +647,183 @@ class MainWindow(QMainWindow):
                 pass
             self._device_watcher = None
 
+    def _on_watcher_snapshot(self, snap: dict) -> None:
+        """M9/M10：监听快照 {device_id: state}（监听线程回调）。
+
+        先做 M10 的掉线/上线判断（只对本工具连上的 WiFi 设备），再发
+        devices_changed 刷新列表。日志经 bridge 回主线程写（监听线程
+        不直接碰控件）。"""
+        prev = dict(self._watcher_snapshot)
+        self._watcher_snapshot = dict(snap or {})
+        mgr = self._wifi_reconnect
+        if mgr is not None and getattr(mgr, "enabled", True):
+            saved = set(core.settings.get("saved_wifi_devices") or [])
+            # 新 P2-7：掉线判定只认 offline（或快照里消失）；unauthorized /
+            # no permissions / unknown 走授权提示分支，不进重连、不烧 5 次。
+            _AUTH_STATES = ("unauthorized", "no permissions", "unknown")
+            for dev_id, state in (snap or {}).items():
+                was = prev.get(dev_id)
+                dev = next((d for d in self.device_panel.devices
+                            if d.id == dev_id), None)
+                if dev is None:
+                    continue
+                conn = str(getattr(getattr(dev, "connection_type", ""),
+                                   "value",
+                                   getattr(dev, "connection_type", ""))).upper()
+                if conn != "WIFI" and ":" not in str(dev_id):
+                    continue
+                if state in _AUTH_STATES:
+                    # 授权问题：提示用户去设备上点允许，不自动重连
+                    if was == "device":
+                        self.bridge.on_log_event(
+                            f"WiFi 设备 {dev_id} 未授权（{state}）：请在手机上点"
+                            "“允许 USB 调试”，授权后自动恢复，不会自动重连",
+                            "warning")
+                        v6_compat.record_device_event(dev_id, online=False)
+                    continue
+                if was == "device" and state != "device":
+                    # 掉线：只对本工具连上的设备自动重连
+                    if dev_id in saved:
+                        try:
+                            mgr.device_offline(dev)
+                        except Exception:
+                            pass
+                        self.bridge.on_log_event(
+                            f"WiFi 设备 {dev_id} 掉线，开始自动重连…", "info")
+                        v6_compat.record_device_event(dev_id, online=False)
+                elif state == "device" and was is not None and was != "device":
+                    try:
+                        mgr.device_online(dev)
+                    except Exception:
+                        pass
+                    v6_compat.record_device_event(dev_id, online=True)
+            # 快照里消失的设备也算掉线（新 P2-7：只有 offline 或消失才进重连）
+            for dev_id, was in prev.items():
+                if dev_id in (snap or {}) or was != "device":
+                    continue
+                dev = next((d for d in self.device_panel.devices
+                            if d.id == dev_id), None)
+                if dev is None:
+                    continue
+                conn = str(getattr(getattr(dev, "connection_type", ""),
+                                   "value",
+                                   getattr(dev, "connection_type", ""))).upper()
+                if conn != "WIFI" and ":" not in str(dev_id):
+                    continue
+                if dev_id in saved:
+                    try:
+                        mgr.device_offline(dev)
+                    except Exception:
+                        pass
+                    self.bridge.on_log_event(
+                        f"WiFi 设备 {dev_id} 掉线（快照里消失），开始自动重连…",
+                        "info")
+                    v6_compat.record_device_event(dev_id, online=False)
+        self.devices_changed.emit()
+
     def _on_devices_changed(self) -> None:
-        """M9：插拔导致设备集合变化 → 刷新列表（安装进行中不刷新，等跑完）。"""
-        if self._closed or self.running:
+        """M9/P1-11：插拔导致设备集合变化 → 刷新列表；安装进行中不直接
+        丢掉事件，记 pending_refresh，跑完后补刷一次。"""
+        if self._closed:
+            return
+        if self.running:
+            self._pending_refresh = True
             return
         self._refresh_devices()
+
+    def _flush_pending_refresh(self) -> None:
+        """P1-11：跑完后补刷一次运行中攒下的插拔事件。"""
+        if self._pending_refresh:
+            self._pending_refresh = False
+            self._refresh_devices()
+
+    # -- M10：WiFi 自动重连 ----------------------------------------------
+    def _make_wifi_reconnect_manager(self):
+        """建 WiFi 自动重连管理器（核心版优先，未落地用本地同签名后备）。
+        connect_fn 收设备对象，返回是否连上；回调经 Qt 信号回主线程。"""
+        try:
+            return WifiReconnectManager(
+                connect_fn=self._reconnect_wifi_device,
+                on_reconnected=lambda dev: self.wifi_reconnected.emit(dev),
+                on_gave_up=lambda dev: self.wifi_gave_up.emit(dev),
+                enabled=bool(core.settings.get("wifi_reconnect_enabled", True)))
+        except Exception as exc:  # noqa: BLE001 - 重连起不来不拦启动
+            self.results_panel.add_log_line(f"WiFi 自动重连未启用：{exc}")
+            return None
+
+    def _sync_wifi_reconnect(self) -> None:
+        """设置弹窗改了重连开关后立即生效（不重建管理器，只改开关）。"""
+        if self._wifi_reconnect is None:
+            self._wifi_reconnect = self._make_wifi_reconnect_manager()
+            return
+        try:
+            self._wifi_reconnect.enabled = bool(
+                core.settings.get("wifi_reconnect_enabled", True))
+        except Exception:
+            pass
+
+    def _reconnect_wifi_device(self, device) -> bool:
+        """M10：重连一台 WiFi 设备（管理器后台线程调）。返回是否连上。"""
+        if isinstance(device, dict):
+            dev_id = str(device.get("id") or device.get("key") or "")
+            wifi_ip = str(device.get("wifi_ip") or "")
+        else:
+            dev_id = str(getattr(device, "id", "") or "")
+            wifi_ip = str(getattr(device, "wifi_ip", "") or "")
+        addr = dev_id if dev_id and ":" in dev_id else (
+            f"{wifi_ip}:5555" if wifi_ip else "")
+        if not addr:
+            return False
+        try:
+            ok, _raw, _dev = core.connect_wifi(addr)
+            return bool(ok)
+        except Exception:
+            return False
+
+    def _on_wifi_reconnected(self, dev) -> None:
+        """M10：重连上了——恢复在线并提示，刷新设备列表。"""
+        name = core.device_display_name(dev) if dev is not None else ""
+        msg = f"WiFi 设备 {name or getattr(dev, 'id', '')} 已自动重连恢复在线"
+        self.results_panel.add_log_line(msg)
+        self.statusBar().showMessage(msg)
+        self._refresh_devices()
+
+    def _on_wifi_gave_up(self, dev) -> None:
+        """M10：重连 5 次都失败——停手并提示（标“连接不稳定”，不无限重试）。"""
+        name = core.device_display_name(dev) if dev is not None else ""
+        msg = (f"WiFi 设备 {name or getattr(dev, 'id', '')} 自动重连 5 次失败，"
+               "已停止重试（连接不稳定），请检查设备 WiFi 后手动重连")
+        self.results_panel.add_log_line(msg)
+        self.statusBar().showMessage(msg)
+
+    # -- P1-9 / S10：关于与更新检查 ----------------------------------------
+    def _open_about(self) -> None:
+        """P1-9：菜单里的“关于”入口（设置里的入口在 SettingsDialog）。"""
+        dlg = AboutDialog(self)
+        dlg.exec()
+
+    def _check_update_startup(self) -> None:
+        """S10：启动时在后台查一次 GitHub Releases；有新版只在状态栏/
+        日志里提示，不下载、不弹框。
+        新 P2-16：设置里“启动时检查更新”关掉后不查（离线环境不再每次
+        启动等 8 秒超时后台请求）。"""
+        if not bool(core.settings.get("check_update_on_startup", True)):
+            return
+        try:
+            from adbinstall import __version__ as _ver
+        except Exception:
+            _ver = "0.0.0"
+        worker = UpdateCheckWorker(_ver)
+        worker.done.connect(self._on_update_checked_startup)
+        self._update_worker = worker
+        self._update_thread = run_in_thread(worker)
+
+    def _on_update_checked_startup(self, has_update: bool, tag: str, info: str) -> None:
+        if has_update and tag:
+            msg = (f"有新版 {tag}，去 GitHub Releases 下载"
+                   "（只提示，不自动下载安装）")
+            self.statusBar().showMessage(msg)
+            self.results_panel.add_log_line(msg)
 
     def _check_adb_async(self) -> None:
         worker = _AdbCheckWorker()
@@ -537,6 +922,11 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ 选择/步骤/主按钮
     def _on_selection_changed(self) -> None:
+        # M3：已选 APK 总大小同步给设备区，卡片上“剩余空间装不下已选 APK”
+        # 时标红要实时跟上已选 APK。
+        total = sum(getattr(a, "file_size", 0) or 0
+                    for a in self.apk_panel.selected_apks())
+        self.device_panel.set_apk_total_size(total)
         self._update_start_button()
         self._update_steps()
         self._schedule_installed_fetch()
@@ -658,6 +1048,17 @@ class MainWindow(QMainWindow):
                 d.groups = list(getattr(old[d.id], "groups", None) or [])
         # 备注名兜底合并后，再按 settings 映射统一回填一次（新设备也进组）。
         core.apply_device_groups(devices)
+        # S5：设备换 IP 时提示“IP 从 .101 变成了 .107”（按设备 id 认出同一台，
+        # 不当成新设备；提示写进日志与状态栏）。先只读比较，再由
+        # set_devices 记下本次设备（新设备这次不标“上次扫到”，下次才标）。
+        try:
+            for ch in v6_compat.detect_ip_changes(devices):
+                msg = (f"设备 {ch['device_id']} 的 IP 从 "
+                       f"{ch['old_ip']} 变成了 {ch['new_ip']}")
+                self.results_panel.add_log_line(msg)
+                self.statusBar().showMessage(msg)
+        except Exception:
+            pass
         self.device_panel.set_devices(devices)
         self._on_selection_changed()
 
@@ -666,6 +1067,12 @@ class MainWindow(QMainWindow):
         dev = next((d for d in self.device_panel.devices if d.id == key), None)
         if dev is None:
             return
+        # M10：用户手动断开——告诉重连管理器别追这台（不是掉线）。
+        if self._wifi_reconnect is not None:
+            try:
+                self._wifi_reconnect.device_disconnected_manually(dev)
+            except Exception:
+                pass
         worker = DisconnectWorker(dev)
         worker.done.connect(lambda ok: self._on_disconnected(ok, key))
         worker.error.connect(lambda e: self.results_panel.add_log_line(f"断开失败：{e}"))
@@ -699,6 +1106,12 @@ class MainWindow(QMainWindow):
 
     def _on_wifi_connected(self, ok: bool, msg: str, dev, dlg: WifiDialog) -> None:
         if ok and dev is not None:
+            # M10：本工具连上的设备若之前在重连等待里，取消待重试。
+            if self._wifi_reconnect is not None:
+                try:
+                    self._wifi_reconnect.device_online(dev)
+                except Exception:
+                    pass
             saved = list(core.settings.get("saved_wifi_devices") or [])
             if dev.id not in saved:
                 saved.append(dev.id)
@@ -810,9 +1223,20 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ FTP 扫描
     def _guide_scan(self) -> None:
         self._start_ftp_scan(self.device_panel.subnet_edit.text(),
-                             int(self.device_panel.port_edit.text() or 2121))
+                             core.get_scan_ports())
 
-    def _start_ftp_scan(self, subnet_text: str, port: int) -> None:
+    def _start_ftp_scan(self, subnet_text: str, ports=None) -> None:
+        # M6：ports 为设置里的 ftp_scan_ports 列表（默认 [2121, 21]）；
+        # 兼容旧式单个端口 int（直接当成单元素列表）。
+        if ports is None:
+            ports = core.get_scan_ports()
+        elif isinstance(ports, int):
+            ports = [ports]
+        try:
+            ports = [int(p) for p in ports]
+        except (TypeError, ValueError):
+            ports = core.get_scan_ports()
+        self.device_panel.set_scan_ports(ports)
         try:
             total = len(core.parse_subnet(subnet_text))
         except ValueError as exc:
@@ -834,12 +1258,12 @@ class MainWindow(QMainWindow):
             return
         self.device_panel.set_scanning(True)
         self.device_panel.set_scan_progress(0, total, 0, 0)
-        worker = FtpScanWorker(subnet_text, port,
+        worker = FtpScanWorker(subnet_text, ports=ports,
                                adb_devices=list(self.device_panel.devices))
         worker.found.connect(self._on_ftp_found)
         worker.progress.connect(
             lambda s, t, f, e: self.device_panel.set_scan_progress(s, t, f, e))
-        worker.scan_finished.connect(lambda r: self._on_scan_finished(r, subnet_text, port))
+        worker.scan_finished.connect(lambda r: self._on_scan_finished(r, subnet_text, ports))
         worker.error.connect(lambda e: self.device_panel.set_scan_finished_text(f"扫描失败：{e}"))
         worker.finished.connect(lambda: self.device_panel.set_scanning(False))
         self._scan_worker = worker
@@ -876,19 +1300,23 @@ class MainWindow(QMainWindow):
                 f"该 IP 上次是‘{old_nick}’，本次未确认是同一台，请确认")
         elif old_nick:
             entry["nickname"] = old_nick
-        self.device_panel.set_ftp_devices(
+        # M7：扫描去重——同一台设备双频 WiFi 两个 IP 时按指纹合并成一行，
+        # 两个 IP 都可见；指纹不一致的两行不合并（UI 不做猜测合并）。
+        merged = v6_compat.merge_scan_results(
             self.device_panel.ftp_devices + [entry])
+        self.device_panel.set_ftp_devices(merged)
         self._on_selection_changed()
 
-    def _on_scan_finished(self, results: list, subnet_text: str, port: int) -> None:
+    def _on_scan_finished(self, results: list, subnet_text: str, ports) -> None:
         if self._scan_worker is not None and self._scan_worker.cancelled:
             self.device_panel.set_scan_finished_text(
                 f"已取消：已扫 {len(results)} 台（部分结果），已发现的设备可直接传。")
             return
+        ports_text = ", ".join(str(p) for p in (ports or []))
         if not results:
             elapsed = self._scan_worker.last_elapsed if self._scan_worker else 0.0
             self.device_panel.set_scan_finished_text(
-                SCAN_EMPTY.format(subnet=subnet_text, port=port, elapsed=elapsed))
+                SCAN_EMPTY.format(subnet=subnet_text, ports=ports_text, elapsed=elapsed))
         else:
             self.device_panel.set_scan_finished_text(
                 f"扫描完成：发现 {len(results)} 台 FTP 设备。")
@@ -937,6 +1365,10 @@ class MainWindow(QMainWindow):
             "ftp_concurrency": int(core.settings.get("ftp_concurrency", 3)),
             # P1-8：全局并发取核心 Settings，不再写死 8
             "global_concurrency": int(core.settings.get("global_concurrency", 8)),
+            # M8：并发自动/手动交给核心引擎（BatchEngine 每批开始前按
+            # suggest_concurrency 微调，Qt 侧只做一次可见的原因预览）。
+            "concurrency_mode": ("auto" if str(core.settings.get(
+                "concurrency_mode", "手动") or "手动") == "自动" else "manual"),
             "remote_dir": str(core.settings.get("ftp_remote_dir", "")),
         }
 
@@ -949,16 +1381,43 @@ class MainWindow(QMainWindow):
                 problems.append("ADB 不可用：请安装 platform-tools 或点右上角“ADB 路径…”选择 adb")
         # devices 已是实际参与的设备（离线/未授权已排除）；核心 precheck 负责其余项
         problems += core.precheck(devices, apks, self._run_options())
+        # S6：分包失败给明确下一步——bundletool 不在装前拦住并明说缺什么，
+        # 提示含可点下载链接 + “下载后放到哪”的路径；缺 base APK 同样装前拦住。
+        split_apks = [a for a in (apks or []) if getattr(a, "is_split", False)]
+        if split_apks and self.mode in ("adb", "mixed"):
+            try:
+                from adbinstall.apk.bundletool import (
+                    BUNDLETOOL_DOWNLOAD_URL, find_bundletool,
+                    missing_bundletool_message)
+                bt = find_bundletool(core.find_adb())
+                if bt is None:
+                    names = "、".join(a.file_name or a.path for a in split_apks)
+                    problems.append(
+                        missing_bundletool_message(names)
+                        + f" 下载链接：<a href=\"{BUNDLETOOL_DOWNLOAD_URL}\">"
+                        f"{BUNDLETOOL_DOWNLOAD_URL}</a>")
+            except Exception:
+                pass
+            try:
+                from adbinstall.apk.splits import detect_split
+                for a in split_apks:
+                    info = detect_split(a.path)
+                    if not info.is_split:
+                        continue
+                    if info.corrupt:
+                        problems.append(
+                            f"分包 {a.file_name or a.path} 已损坏：{info.reason}，"
+                            "装前拦住：请重新下载/重新导出后再试。")
+                    elif not info.base_apk:
+                        # 容器里一个可安装的 APK 都没有（base_apk 只在无条目时
+                        # 为空，见 splits._pick_base 的回落规则）。
+                        problems.append(
+                            f"分包 {a.file_name or a.path} 缺 base APK"
+                            "（容器里没有可安装的 APK），装前拦住：请换一个完整"
+                            "的 .apks 文件再试。")
+            except Exception:
+                pass
         return problems
-
-    def _storage_problems(self, devices, apks) -> list[str]:
-        """P1-5：开始安装前调一次核心 storage_precheck（并行、超时 5 秒/台，
-        查不到放行）。返回问题列表（为空即放行）。"""
-        try:
-            return core.storage_precheck_parallel(devices, apks, timeout=5.0)
-        except Exception as exc:  # noqa: BLE001 - 预检本身失败不拦安装
-            self.results_panel.add_log_line(f"存储预检失败（已放行）：{exc}")
-            return []
 
     def _run_endpoints(self) -> dict:
         """本次 FTP 运行的端点表：已保存配置 + 面板当前设备（密码只进内存，不保存）。"""
@@ -978,23 +1437,90 @@ class MainWindow(QMainWindow):
         for a in apks:
             a.is_selected = True
         problems = self._preflight(devices, apks)
-        # P1-5：存储空间预检（并行、每台 5 秒超时、查不到放行）。
-        # 方案：弹确认（不预先标红删任务）——超了也允许用户坚持继续。
-        if not problems and self.mode in ("adb", "mixed"):
-            storage_problems = self._storage_problems(devices, apks)
-            if storage_problems:
-                text = "\n".join(storage_problems)
+        if problems:
+            self.start_reason.setText("；".join(problems))
+            self.results_panel.set_summary("开始前检查未通过：" + "；".join(problems), failed=True)
+            return
+        # S2：电量 <15% 装前黄字提示（不拦安装，只提示：安装中可能关机）。
+        low = []
+        for d in devices:
+            try:
+                b = int(getattr(d, "battery_level", None))
+            except (TypeError, ValueError):
+                continue
+            if b < 15:
+                low.append(f"{core.device_display_name(d)}（电量 {b}%）")
+        if low:
+            warn = "⚠ 电量低，安装中可能关机：" + "、".join(low)
+            self.start_reason.setText(warn)
+            self.start_reason.setStyleSheet("color: #B45309;")
+            self.results_panel.add_log_line(warn)
+        else:
+            self.start_reason.setStyleSheet("")
+        # S1：装前签名冲突检查（只警告、不硬拦；红字警告，确认后才跑）。
+        if self.mode in ("adb", "mixed"):
+            warnings = core.check_signature_conflicts(apks)
+            if warnings:
+                text = "<br>".join(f"• {w}" for w in warnings)
                 if QMessageBox.question(
-                        self, "存储空间可能不足",
-                        f"{text}\n\n现在开始安装可能会装到一半失败。仍要继续吗？",
+                        self, "签名 / 重复警告",
+                        f"<p style='color:#D1242F'>{text}</p>"
+                        "<p>确认无误后仍要继续吗？</p>",
                         QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
-                    self.start_reason.setText("；".join(storage_problems))
+                    self.start_reason.setText("；".join(warnings))
                     self.results_panel.set_summary(
-                        "已取消开始：" + "；".join(storage_problems), failed=True)
+                        "已取消开始：" + "；".join(warnings), failed=True)
                     return
+        # P2-23：存储空间预检改后台线程（不再冻界面约 5 秒）；结果回来
+        # 再决定是弹确认还是直接开跑（见 _on_storage_precheck_done）。
+        if self.mode in ("adb", "mixed"):
+            self._pending_start = (devices, apks)
+            worker = StoragePrecheckWorker(devices, apks)
+            worker.done.connect(self._on_storage_precheck_done)
+            worker.error.connect(lambda e: self._on_storage_precheck_done([]))
+            self._precheck_worker = worker
+            self._precheck_thread = run_in_thread(worker)
+            return
+        self._begin_run(devices, apks)
+
+    def _on_storage_precheck_done(self, storage_problems) -> None:
+        """P2-23：后台存储预检回来了。超了弹确认（选否则取消开始，
+        方案与原来一致：不预先标红删任务，超了也允许用户坚持继续），
+        没超直接开跑。"""
+        self._precheck_worker = None
+        pending = self._pending_start
+        self._pending_start = None
+        if pending is None:
+            return
+        devices, apks = pending
+        if storage_problems:
+            # S2：空间不足时按设置“拦截/只提示”（默认只提示）。
+            if str(core.settings.get("space_precheck_mode", "提示") or "提示") == "拦截":
+                text = "\n".join(storage_problems)
+                self.start_reason.setText("空间不足，已按设置拦截，未开始安装：" + text)
+                self.results_panel.set_summary(
+                    "空间不足，已拦截（设置：空间不足时“拦截”）：" + "；".join(storage_problems),
+                    failed=True)
+                return
+            text = "\n".join(storage_problems)
+            if QMessageBox.question(
+                    self, "存储空间可能不足",
+                    f"{text}\n\n现在开始安装可能会装到一半失败。仍要继续吗？",
+                    QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+                self.start_reason.setText("；".join(storage_problems))
+                self.results_panel.set_summary(
+                    "已取消开始：" + "；".join(storage_problems), failed=True)
+                return
+        self._begin_run(devices, apks)
+
+    def _begin_run(self, devices, apks, only_keys: set | None = None) -> None:
+        """_on_start_clicked 的后半段（预检/签名检查都通过后才进）：
+        FTP 密码、建任务、填结果表、开跑。only_keys（M1 续跑用）：
+        只保留 (device_id, apk_path) 在集合里的任务，只续跑没跑完的。"""
         # FTP：需要账号密码且没保存过的，传包前只问一次密码（行内问，不进表单）
         self._ftp_passwords = {}
-        if self.mode in ("ftp", "mixed") and not problems:
+        problems: list[str] = []
+        if self.mode in ("ftp", "mixed"):
             eps = self._run_endpoints()
             for d in self.device_panel.selected_ftp_devices():
                 ep = eps.get(d["key"])
@@ -1026,6 +1552,15 @@ class MainWindow(QMainWindow):
                 t for t in self._run_tasks
                 if (t.device.id if t.device else "", t.apk.path if t.apk else "")
                 not in self._skip_pairs]
+        # M1：续跑只跑没跑完的（only_keys 是续跑确认后给的任务键集合）。
+        if only_keys is not None:
+            self._run_tasks = [
+                t for t in self._run_tasks
+                if (t.device.id if t.device else "",
+                    t.apk.path if t.apk else "") in only_keys]
+        # M1：运行开始时把任务清单快照写盘（设备+APK+选项+已完成状态，
+        # 不含密码），每完成一个任务更新快照（见 _on_task_event）。
+        self._write_resume_snapshot()
         rows = []
         for t in self._run_tasks:
             rows.append({"task_id": t.id,
@@ -1036,10 +1571,47 @@ class MainWindow(QMainWindow):
                          "status": "PENDING", "message": "",
                          "raw": "", "duration": None, "remote_path": "",
                          "progress_text": "", "verify": "",
-                         "installed_version": ""})
+                         "installed_version": "",
+                         # P2-7：分包任务带标记，结果表给独立状态
+                         "is_split": bool(getattr(t.apk, "is_split", False))})
         self._task_rows = {r["task_id"]: r for r in rows}
         self.results_panel.set_tasks(rows)
         self._start_run()
+
+    def _on_pack_failure_log(self) -> None:
+        """M9：结果页“打包失败日志”按钮——调核心 build_failure_log_zip，
+        失败任务的 adb 原文 + 设备信息 + APK 信息 + 设置快照打成一个 zip，
+        文件名带时间戳；无失败任务时按钮本身置灰，这里是兜底。"""
+        failed = [t for t in self._run_tasks
+                  if str(getattr(t.status, "value", t.status)).upper()
+                  in ("FAILED", "UNVERIFIED")]
+        if not failed:
+            # 任务对象里没有，但结果表里有失败行时用行 dict 兜底
+            failed = [r for r in self.results_panel.tasks.values()
+                      if r.get("status") in ("FAILED", "UNVERIFIED")]
+        if not failed:
+            QMessageBox.information(self, "打包失败日志", "当前没有失败任务，无需打包。")
+            return
+        settings_snapshot = {
+            k: core.settings.get(k)
+            for k in ("usb_concurrency", "wifi_concurrency", "ftp_concurrency",
+                      "global_concurrency", "install_replace", "allow_downgrade",
+                      "timeout_multiplier", "auto_retry_failed", "ftp_scan_ports")}
+        log_text = "\n".join(self.results_panel._log_lines)
+        out_dir = Path.home() / "Downloads"
+        if not out_dir.exists():
+            out_dir = Path.cwd()
+        try:
+            path = core.build_failure_log_zip(
+                failed, list(self.device_panel.devices),
+                settings_snapshot, log_text, str(out_dir))
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "打包失败", f"打包失败日志失败：{exc}")
+            return
+        self.results_panel.add_log_line(f"失败日志已打包：{path}")
+        QMessageBox.information(
+            self, "打包失败日志",
+            f"失败日志已打包：\n{path}\n\n可把这个 zip 发给别人定位问题。")
 
     def _start_run(self) -> None:
         self.running = True
@@ -1065,11 +1637,78 @@ class MainWindow(QMainWindow):
         self._lock_ui(True)
         self._elapsed_timer.start()
         endpoints = self._run_endpoints() if self.mode in ("ftp", "mixed") else None
+        # M8：并发自动调——设置里“自动”时先算一次建议值，把调整原因写进
+        # 日志与状态栏（原因字符串来自 suggest_concurrency）；真正的
+        # 并发调整由核心 BatchEngine 每批开始前做（从设置上限出发，每次
+        # ±1），这里不改 global_concurrency——否则自动模式只能往下调、
+        # 永远升不回上限。
+        options = self._run_options()
+        if str(options.get("concurrency_mode", "manual")) == "auto":
+            try:
+                avg = v6_compat.history_avg_seconds(
+                    core.list_history(limit=200))
+                online = len([d for d in self._run_devices()
+                              if getattr(d, "status", "") in ("ONLINE", "device")])
+                cap = int(options.get("global_concurrency", 8))
+                _suggested, reason = v6_compat.suggest_concurrency(
+                    online, avg, cap, cap, "auto")
+                msg = f"并发自动调：{reason}"
+                self.results_panel.add_log_line(msg)
+                self.statusBar().showMessage(msg)
+            except Exception as exc:  # noqa: BLE001 - 自动调失败不拦安装
+                self.results_panel.add_log_line(f"并发自动调失败，用设置值：{exc}")
         runner = InstallRunner(self._run_tasks, self.mode.upper(),
-                               self._run_options(), bridge=self.bridge,
+                               options, bridge=self.bridge,
                                endpoints=endpoints)
         self._install_runner = runner
         self._install_thread = run_in_thread(runner)
+
+    # -- M1：断网/断电续跑（快照写盘 / 更新 / 收尾）--------------------------
+    def _write_resume_snapshot(self) -> None:
+        """运行开始时写快照：全部任务 pending；key 为 InstallTask.id，
+        state 为核心格式（小写 pending/done/failed/skipped）；不含密码。"""
+        try:
+            tasks = [{
+                "key": t.id or "",
+                "device_id": t.device.id if t.device else "",
+                "device_label": core.device_display_name(t.device) if t.device else "",
+                "apk_path": t.apk.path if t.apk else "",
+                "package": getattr(t.apk, "package_name", "") or "",
+                "mode": str(getattr(t.mode, "value", t.mode)).lower(),
+                "state": "pending", "attempts": 0,
+            } for t in self._run_tasks]
+            v6_compat.write_resume_snapshot(tasks, self._run_options())
+        except Exception as exc:  # noqa: BLE001 - 快照写失败不拦安装
+            log.warning("写续跑快照失败：%s", exc)
+
+    def _sync_resume_snapshot(self) -> None:
+        """跑完后按任务终态同步快照：还有未完成任务留快照（下次启动可续跑），
+        全部完成则清掉快照。崩溃时正在跑的那一个任务仍是 pending，
+        下次启动标“未完成”不标“成功”。"""
+        try:
+            if not self._run_tasks:
+                v6_compat.clear_resume_snapshot()
+                return
+            tasks = []
+            for t in self._run_tasks:
+                row = self._task_rows.get(t.id, {})
+                tasks.append({
+                    "key": t.id or "",
+                    "device_id": t.device.id if t.device else "",
+                    "device_label": core.device_display_name(t.device) if t.device else "",
+                    "apk_path": t.apk.path if t.apk else "",
+                    "package": getattr(t.apk, "package_name", "") or "",
+                    "mode": str(getattr(t.mode, "value", t.mode)).lower(),
+                    "state": v6_compat.map_status_to_snapshot_state(
+                        row.get("status", "PENDING")),
+                    "attempts": int(getattr(t, "attempts", 0) or 0),
+                })
+            if v6_compat.pending_count({"tasks": tasks}) == 0:
+                v6_compat.clear_resume_snapshot()
+            else:
+                v6_compat.write_resume_snapshot(tasks, self._run_options())
+        except Exception as exc:  # noqa: BLE001 - 快照同步失败不影响收尾
+            log.warning("同步续跑快照失败：%s", exc)
 
     def _lock_ui(self, locked: bool) -> None:
         self.device_panel.refresh_btn.setEnabled(not locked)
@@ -1173,6 +1812,13 @@ class MainWindow(QMainWindow):
                 # 详情与导出用的 adb 原文从任务对象读（TaskEvent 本身不带 raw）
                 if getattr(task, "raw_output", ""):
                     row["raw"] = task.raw_output
+                # M1：任务终态到达即更新快照（崩溃时正在跑的仍是未完成）。
+                try:
+                    v6_compat.update_resume_task_state(
+                        task.id or "",
+                        status, int(getattr(task, "attempts", 0) or 0))
+                except Exception:
+                    pass
             if status == "PUSHED" and task is not None:
                 # F-S3：设备上位置只取路径（不带整句文案），供位置列 + 点击复制
                 m = re.search(r"已推送到 (.+?)，请在", task.message or "")
@@ -1285,6 +1931,10 @@ class MainWindow(QMainWindow):
         self._last_summary_text = text
         self._last_summary_rich = rich
         self.results_panel.set_summary(text, failed=(failed > 0), rich=rich)
+        # P1-11：跑完后补刷一次运行中攒下的插拔事件。
+        self._flush_pending_refresh()
+        # M1：跑完按终态同步快照（全完成则清掉，还有未完成则留着下次续跑）。
+        self._sync_resume_snapshot()
         # M5：每次运行结束自动记一条历史（只存元数据，密码绝不进历史）
         self._record_history(elapsed, cancelled)
         # M1：ADB 成功任务事后核对版本（引擎未写 verification 标记时 Qt 补做；
@@ -1697,6 +2347,170 @@ class MainWindow(QMainWindow):
         self.preset_status.setText(f"已打开预设“{preset.get('name', '')}”")
         self._on_selection_changed()
 
+    def _on_export_presets(self) -> None:
+        """新 P1-2：预设页导出预设（调核心 bundle.export_bundle）。"""
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出预设", "adb-installer-presets.json",
+            "预设导出文件 (*.json)")
+        if not path:
+            return
+        try:
+            out = v6_compat.export_presets_bundle(path)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "导出预设失败", f"导出预设失败：{exc}")
+            return
+        self.preset_status.setText(f"预设已导出：{out}")
+        QMessageBox.information(self, "导出预设", f"预设已导出：\n{out}")
+
+    def _on_import_presets(self) -> None:
+        """新 P1-2：预设页导入预设。导入前用 preview_bundle 查将覆盖的
+        同名预设，弹确认并打印被覆盖的预设名；全坏文件明确报错。"""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "导入预设", "", "预设导出文件 (*.json)")
+        if not path:
+            return
+        preview = v6_compat.preview_bundle(path)
+        if preview.get("errors"):
+            QMessageBox.warning(
+                self, "导入预设失败",
+                "导入文件损坏，无法导入：\n" + "\n".join(preview["errors"]))
+            return
+        try:
+            existing = {p.get("name", "") for p in core.list_presets()}
+        except Exception:
+            existing = set()
+        overwrite = [n for n in (preview.get("presets") or []) if n in existing]
+        if overwrite:
+            if QMessageBox.question(
+                    self, "导入预设",
+                    "导入会覆盖以下同名预设：\n" + "\n".join(f"• {n}" for n in overwrite)
+                    + "\n\n确定要覆盖吗？",
+                    QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+                return
+        try:
+            result = v6_compat.import_presets_bundle(path)
+        except Exception as exc:  # noqa: BLE001 - 全坏文件明确报错
+            QMessageBox.warning(self, "导入预设失败", f"导入失败：{exc}")
+            return
+        imported = int(result.get("presets_imported", 0)) + int(
+            result.get("history_imported", 0))
+        errors = result.get("errors") or []
+        if imported == 0 and errors:
+            QMessageBox.warning(
+                self, "导入预设失败",
+                "一个都没导进去：\n" + "\n".join(errors))
+            return
+        msg = (f"已导入预设 {result.get('presets_imported', 0)} 个、"
+               f"历史 {result.get('history_imported', 0)} 条")
+        if overwrite:
+            msg += "\n被覆盖的预设：" + "、".join(overwrite)
+        if errors:
+            msg += "\n注意：\n" + "\n".join(errors)
+        self._refresh_preset_combo()
+        self.preset_status.setText(msg.split("\n")[0])
+        QMessageBox.information(self, "导入预设", msg)
+
+    def _open_dashboard(self) -> None:
+        """M6：统计仪表盘（只读 history.json 做聚合）。"""
+        dlg = DashboardDialog(self)
+        dlg.exec()
+
+    # -- M5：APK 组 -----------------------------------------------------------
+    def _on_add_apk_group(self, group: str) -> None:
+        """APK 列表旁“添加一组”：整组加进列表；组内文件挪走的标红行，
+        状态栏写清找不着几个，不静默跳过。"""
+        added, missing = self.apk_panel.add_group_paths(group)
+        self.apk_panel.refresh_group_combo()
+        msg = f"已添加组“{group}”：{added} 个 APK"
+        if missing:
+            msg += f"；{len(missing)} 个文件找不到了（已标红）："
+            msg += "、".join(Path(p).name for p in missing)
+        self.apk_panel.set_status(msg)
+        self._on_selection_changed()
+
+    def _open_apk_groups(self) -> None:
+        """M5：组增删改弹窗（新建/改名/删除组，组内 APK 增删）。"""
+        dlg = ApkGroupDialog(self)
+        dlg.exec()
+        self.apk_panel.refresh_group_combo()
+
+    # -- M1：断网/断电续跑 -----------------------------------------------------
+    def _check_resume_snapshot(self) -> None:
+        """启动时若 resume_snapshot.json 里有未完成任务，弹提示
+        “上次有 N 个任务没跑完，要不要继续？”；点“是”进续跑确认
+        （设备不在标灰、APK 挪走标红，确认后才跑；只续跑没跑完的）。"""
+        if self._closed or self.running:
+            return
+        try:
+            snap = v6_compat.load_resume_snapshot()
+        except Exception:
+            return
+        n = v6_compat.pending_count(snap)
+        if not snap or n == 0:
+            return
+        self._resume_snapshot = snap
+        if QMessageBox.question(
+                self, "上次的任务没跑完",
+                f"上次有 {n} 个任务没跑完，要不要继续？\n"
+                "（只续跑没跑完的，已完成的不会重跑）",
+                QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+            return
+        self._resume_from_snapshot(snap)
+
+    def _resume_from_snapshot(self, snap: dict) -> None:
+        """续跑确认：重新做设备匹配与预检，设备不在标灰、APK 挪走标红，
+        确认后才跑；只续跑没跑完的。"""
+        tasks = [t for t in (snap.get("tasks") or [])
+                 if str((t or {}).get("state", "")).lower() == "pending"]
+        adb_ids = {d.id for d in self.device_panel.devices}
+        ftp_keys = {d["key"] for d in self.device_panel.ftp_devices}
+        rows = []
+        for t in tasks:
+            did = str(t.get("device_id", ""))
+            p = str(t.get("apk_path", ""))
+            label = (f"{t.get('device_label') or did} × "
+                     f"{t.get('package') or Path(p).name}")
+            rows.append({
+                "key": str(t.get("key") or ""),
+                "device_id": did, "apk_path": p,
+                "label": label,
+                "device_label": t.get("device_label") or did,
+                "apk_label": t.get("package") or Path(p).name,
+                "device_ok": did in adb_ids or did in ftp_keys,
+                "apk_ok": bool(p) and Path(p).is_file(),
+            })
+        dlg = ResumeDialog(self, pending=len(tasks), rows=rows)
+        if not dlg.exec():
+            return
+        runnable = dlg.runnable_keys()
+        if not runnable:
+            QMessageBox.information(self, "续跑", "没有能续跑的任务（设备不在或 APK 已移走）。")
+            return
+        # 选中续跑任务涉及的设备与 APK，再走正常开始流程（only_keys 过滤）。
+        by_key = {r["key"]: r for r in rows}
+        want_devs = {by_key[k]["device_id"] for k in runnable if k in by_key}
+        self.device_panel.set_selected_keys(
+            [d.id for d in self.device_panel.devices if d.id in want_devs]
+            + [k for k in self.device_panel.ftp_devices
+               if k["key"] in want_devs])
+        apk_paths = [by_key[k]["apk_path"] for k in runnable
+                     if k in by_key and by_key[k]["apk_path"]
+                     and Path(by_key[k]["apk_path"]).is_file()]
+        if apk_paths:
+            self.apk_panel.add_paths(apk_paths)
+        self._on_selection_changed()
+        only = {(by_key[k]["device_id"], by_key[k]["apk_path"])
+                for k in runnable if k in by_key}
+        devices = self._run_devices()
+        apks = self.apk_panel.selected_apks()
+        problems = self._preflight(devices, apks)
+        if problems:
+            self.start_reason.setText("；".join(problems))
+            self.results_panel.set_summary(
+                "续跑前检查未通过：" + "；".join(problems), failed=True)
+            return
+        self._begin_run(devices, apks, only_keys=only)
+
     def _open_history(self) -> None:
         """M5：安装历史页。"""
         dlg = HistoryDialog(self)
@@ -1706,7 +2520,15 @@ class MainWindow(QMainWindow):
     def _rerun_history(self, rec: dict, auto_start: bool = False) -> None:
         """M5：重跑这批。按设备 id / APK 包名+版本码匹配，缺失的列出来，不静默跳过。
         auto_start=True（S6“重跑上次”确认后）：有缺失项也只跑能找到的部分，
-        不再弹缺失提示框（确认弹窗里已经列过缺失项）。"""
+        不再弹缺失提示框（确认弹窗里已经列过缺失项）。
+        S8：重跑时该条历史的备注跟着显示（状态栏 + 日志）。"""
+        try:
+            note = v6_compat.get_history_note(rec)
+        except Exception:
+            note = ""
+        if note:
+            self.preset_status.setText(f"重跑这批（备注：{note}）")
+            self.results_panel.add_log_line(f"重跑这批，备注：{note}")
         mode = str(rec.get("mode", "adb")).lower()
         if mode not in ("adb", "ftp", "mixed"):
             mode = "adb"
@@ -2023,6 +2845,8 @@ class MainWindow(QMainWindow):
             # v4 M9/M10：主题模式与插拔监听可能改了，立即生效。
             self._apply_effective_theme()
             self._sync_device_watcher()
+            # v5 M10：WiFi 自动重连开关可能改了，立即生效。
+            self._sync_wifi_reconnect()
 
     def _show_undo(self, message: str, payload) -> None:
         self._undo_payload = payload
@@ -2098,6 +2922,10 @@ class MainWindow(QMainWindow):
             if self.results_panel.table.hasFocus():
                 self.results_panel.table.selectAll()
                 return
+        if event.key() == Qt.Key_Delete and self.results_panel.table.hasFocus():
+            # P1-10：结果表 Delete 键明确不处理——结果行是运行记录，
+            # 不是可删除的列表项；按 Delete 不删行、不报错、不弹框。
+            return
         if event.key() == Qt.Key_Delete and self.apk_panel.list.hasFocus():
             self.apk_panel.delete_selected_rows()
             self._on_selection_changed()
@@ -2123,6 +2951,19 @@ class MainWindow(QMainWindow):
             self.drop_overlay.setGeometry(self.rect().adjusted(10, 10, -10, -10))
 
     def closeEvent(self, event) -> None:
+        # M8：强制关闭已确认时直接关，不再等线程。
+        if self._force_close:
+            if self._close_timer is not None:
+                self._close_timer.stop()
+            self._closed = True
+            super().closeEvent(event)
+            return
+        # M10：先停 WiFi 自动重连（正在等的重连定时器不再触发）。
+        if self._wifi_reconnect is not None:
+            try:
+                self._wifi_reconnect.stop()
+            except Exception:
+                pass
         # M9：先停插拔监听（后台线程），再走原有关闭流程。
         if self._device_watcher is not None:
             try:
@@ -2180,7 +3021,10 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
     def _defer_close(self, event, threads) -> None:
-        """线程还在跑：先拒绝关闭，等线程结束时再关（finished -> close）。"""
+        """线程还在跑：先拒绝关闭，等线程结束时再关（finished -> close）。
+
+        M8/P2-1：超过 30 秒还不结束，弹二次确认“仍要关闭（可能残留进程）”，
+        用户确认后强制关并记 warning；正常关闭行为不变。"""
         if self._close_pending:
             self.statusBar().showMessage("正在停止…请稍候再关闭")
             event.ignore()
@@ -2192,7 +3036,38 @@ class MainWindow(QMainWindow):
                 t.finished.connect(self.close)
             except Exception:
                 pass
+        # 30 秒后还没关掉：二次确认强制关闭（只弹一次，见 _on_close_wait_timeout）。
+        self._close_timer = QTimer(self)
+        self._close_timer.setSingleShot(True)
+        self._close_timer.setInterval(30000)
+        self._close_timer.timeout.connect(self._on_close_wait_timeout)
+        self._close_timer.start()
         event.ignore()
+
+    def _should_prompt_force_close(self) -> bool:
+        """M8：offscreen（测试）环境不弹模态框；测试可 monkeypatch 本方法
+        走确认分支。"""
+        app = QApplication.instance()
+        return app is None or app.platformName() != "offscreen"
+
+    def _on_close_wait_timeout(self) -> None:
+        """M8：_defer_close 等待超 30 秒后的强制关闭出口。"""
+        if not self._close_pending or self._closed:
+            return
+        # offscreen（测试）环境不弹模态框：只记 warning，不替用户做决定。
+        if not self._should_prompt_force_close():
+            log.warning("关闭等待超 30 秒（offscreen 环境，不弹强制关闭确认）")
+            return
+        if QMessageBox.question(
+                self, "仍要关闭吗？",
+                "安装 / 后台线程 30 秒还没停下来。\n\n"
+                "点“是”会强制关闭窗口，可能残留后台进程（adb / 安装线程）；"
+                "点“否”继续等它停下来。",
+                QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+            return
+        log.warning("用户确认强制关闭：后台线程 30 秒未结束，可能残留进程")
+        self._force_close = True
+        self.close()
 
 
 def _thread_running(t) -> bool:

@@ -19,9 +19,10 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from ..errors import FtpError, TransferCancelled, TransferOutcomeUncertain
+from ..errors import (FtpError, TransferCancelled, TransferOutcomeUncertain,
+                      is_retryable_ftp_failure)
 from ..ftp.client import FtpConnection
-from ..ftp.scanner import KNOWN_FTP_PORTS
+from ..ftp.scanner import get_default_scan_ports
 from ..logging_setup import get_logger
 from ..models import (FtpEndpoint, InstallMode, InstallStatus, InstallTask,
                       RunSummary, VerificationStatus)
@@ -49,7 +50,12 @@ class FtpPushEngine:
                  ftp_parallel: int = DEFAULT_FTP_PARALLEL,
                  connection_factory=None,
                  on_task=None, on_log=None, on_engine=None,
-                 speed_limit_mbps: float = 0.0, history_store=None):
+                 speed_limit_mbps: float = 0.0, history_store=None,
+                 # v5 M4：传输中断自动重传一次（默认开），重传前等 3 秒；
+                 # v5 M6：扫描端口列表（None = 读设置），端点回落复用同一份列表。
+                 auto_retry_failed: bool = True,
+                 retry_delay_seconds: float = 3.0,
+                 ftp_scan_ports=None):
         self.endpoints = endpoints or {}
         self.ftp_parallel = max(1, min(4, ftp_parallel))
         self._factory = connection_factory  # fn(endpoint) -> FtpConnection
@@ -59,6 +65,11 @@ class FtpPushEngine:
         # S12：每设备限速 MB/s，0=不限
         self.speed_limit_bps = int(max(0.0, speed_limit_mbps) * 1024 * 1024)
         self.history_store = history_store  # M5：有则每次运行结束自动记一条
+        self.auto_retry_failed = bool(auto_retry_failed)
+        self.retry_delay_seconds = float(retry_delay_seconds or 0.0)
+        self._ftp_scan_ports = (tuple(ftp_scan_ports)
+                                if ftp_scan_ports else None)
+        self._known_ports_cache: frozenset | None = None
         self.tasks: list[InstallTask] = []
         self.cancel_event = threading.Event()
         self._pauser = Pauser()
@@ -103,26 +114,45 @@ class FtpPushEngine:
                         if t.status in (InstallStatus.SUCCESS, InstallStatus.FAILED,
                                         InstallStatus.SKIPPED, InstallStatus.PUSHED,
                                         InstallStatus.UNVERIFIED))
-        self.on_task(TaskEvent(task_id=task.id, status=task.status,
-                               message=task.message, progress=task.progress,
-                               bytes_sent=task.bytes_sent,
-                               bytes_total=task.bytes_total,
-                               completed=completed, total=len(self.tasks)))
+        # v5 P1-6：回调异常记日志，不炸引擎（与 InstallEngine 同款保护）。
+        try:
+            self.on_task(TaskEvent(task_id=task.id, status=task.status,
+                                   message=task.message, progress=task.progress,
+                                   bytes_sent=task.bytes_sent,
+                                   bytes_total=task.bytes_total,
+                                   completed=completed, total=len(self.tasks)))
+        except Exception:  # noqa: BLE001
+            log.warning("on_task 回调异常（已忽略，不影响推送）", exc_info=True)
 
     def _emit_log(self, text: str, level: str = "INFO") -> None:
         if self.on_log:
-            self.on_log(LogEvent(text=text, level=level))
+            try:
+                self.on_log(LogEvent(text=text, level=level))
+            except Exception:  # noqa: BLE001 - 回调异常不炸引擎
+                log.warning("on_log 回调异常（已忽略，不影响推送）", exc_info=True)
 
     def _emit_engine(self, kind: str) -> None:
         if self.on_engine:
-            self.on_engine(EngineEvent(kind=kind, summary={
-                "total": self.summary.total, "pushed": self.summary.pushed,
-                "failed": self.summary.failed, "skipped": self.summary.skipped,
-                "unverified": self.summary.unverified,
-                "duration": self.summary.duration,
-                "cancelled": self.summary.cancelled,
-                "paused": self.summary.paused,
-                "by_mode": self.summary.by_mode}))
+            try:
+                self.on_engine(EngineEvent(kind=kind, summary={
+                    "total": self.summary.total, "pushed": self.summary.pushed,
+                    "failed": self.summary.failed, "skipped": self.summary.skipped,
+                    "unverified": self.summary.unverified,
+                    "duration": self.summary.duration,
+                    "cancelled": self.summary.cancelled,
+                    "paused": self.summary.paused,
+                    "by_mode": self.summary.by_mode}))
+            except Exception:  # noqa: BLE001 - 回调异常不炸引擎
+                log.warning("on_engine 回调异常（已忽略，不影响推送）", exc_info=True)
+
+    def _known_ports(self) -> frozenset:
+        """v5 M6：端点回落用的已知 FTP 端口 = 扫描端口列表（同一份来源）。"""
+        if self._known_ports_cache is None:
+            if self._ftp_scan_ports:
+                self._known_ports_cache = frozenset(self._ftp_scan_ports)
+            else:
+                self._known_ports_cache = frozenset(get_default_scan_ports())
+        return self._known_ports_cache
 
     def endpoint_for(self, task: InstallTask) -> FtpEndpoint | None:
         """P1-1：先查端点表；找不到时只在设备 id 端口是已知 FTP 端口时
@@ -141,7 +171,7 @@ class FtpPushEngine:
             except ValueError:
                 log.warning("设备 %s 的 id 端口不是数字，找不到 FTP 端点", dev.id)
                 return None
-            if port_n in KNOWN_FTP_PORTS:
+            if port_n in self._known_ports():
                 log.warning("设备 %s 没有 FTP 端点配置，回落用 id 里的已知 FTP 端口 %s",
                             dev.id, port_n)
                 return FtpEndpoint(host=host, port=port_n)
@@ -205,10 +235,19 @@ class FtpPushEngine:
             with self._global_sem:
                 self._execute(task)
 
+    def _sleep_retry(self) -> bool:
+        """v5 M4：重传前等待；等待中被取消返回 False。"""
+        deadline = time.monotonic() + max(0.0, self.retry_delay_seconds)
+        while time.monotonic() < deadline:
+            if self.cancel_event.is_set():
+                return False
+            time.sleep(min(0.1, deadline - time.monotonic()))
+        return not self.cancel_event.is_set()
+
     def _execute(self, task: InstallTask) -> None:
         task.status = InstallStatus.RUNNING
         task.started_at = time.monotonic()
-        task.attempts += 1
+        task.attempts = 0
         task.bytes_total = task.apk.file_size if task.apk else 0
         # P1-16：每任务固定一个临时名后缀，取消/暂停后续传能找到同一个 .part
         if not task.ftp_tmp_suffix:
@@ -228,6 +267,50 @@ class FtpPushEngine:
                             "请先扫描局域网 FTP 或手动添加该设备的 FTP 端点")
             self._finish_task(task, force=True)
             return
+        # v5 M4：传输中断自动重传一次——upload() 内部已先走 REST 续传，
+        # 续传失败再从头重传一次；仍失败且是瞬断类时，引擎再重传一次。
+        # v6 G-7（新 P2-3/4/23）：重传分支重置 started_at，并清 bytes_sent /
+        # progress（进度按第 2 次重算）；第 1 次的 message/raw 保存下来，
+        # 拼进最终 raw_output（失败现场不只剩日志）。
+        max_attempts = 2 if self.auto_retry_failed else 1
+        first_message = ""
+        first_raw = ""
+        while True:
+            task.attempts += 1
+            ok, retryable = self._upload_attempt(task, ep)
+            if ok or task.status == InstallStatus.SKIPPED:
+                break
+            if retryable and task.attempts < max_attempts:
+                first_message, first_raw = task.message, task.raw_output
+                self._emit_log(
+                    f"[{task.device.id}] 第 {task.attempts} 次推送失败"
+                    f"（{task.message}），{self.retry_delay_seconds:g} 秒后"
+                    f"自动重传第 {task.attempts + 1} 次（断点续传优先）")
+                if not self._sleep_retry():
+                    task.status = InstallStatus.SKIPPED
+                    task.message = "已取消"
+                    break
+                task.status = InstallStatus.RUNNING
+                task.message = ""
+                task.raw_output = ""
+                # G-7：重传分支重置 started_at，FTP 侧同时清 bytes_sent / progress。
+                task.started_at = time.monotonic()
+                task.bytes_sent = 0
+                task.progress = 0.0
+                continue
+            break
+        if first_raw or first_message:
+            task.raw_output = (
+                f"第 1 次失败：{first_message}\n{first_raw}\n"
+                f"第 {task.attempts} 次：{task.message}\n{task.raw_output}")
+        if task.status == InstallStatus.PUSHED and task.attempts > 1:
+            task.message = f"{task.message}（第 {task.attempts} 次尝试成功）"
+        self._finish_task(task, force=True)
+
+    def _upload_attempt(self, task: InstallTask,
+                        ep) -> tuple[bool, bool]:
+        """单次推送尝试。返回 (ok, retryable)：ok=True 只表示已推送；
+        retryable 只对传输中断类失败为 True（SIZE 问题/取消为 False）。"""
         task_cancel = (self._canceller.event_for(task.id)
                        if self._canceller is not None else self.cancel_event)
         conn = None
@@ -256,30 +339,35 @@ class FtpPushEngine:
             task.message = (f"已推送到 {task.remote_path}，"
                             f"请在 MT 管理器里手动安装")
             task.raw_output = f"PUSHED {ep.host}:{ep.port} {remote_name}"
+            return True, False
         except TransferCancelled:
             task.status = InstallStatus.SKIPPED
             task.message = "已取消"
+            return False, False
         except TransferOutcomeUncertain as exc:
             # P0-2：传完无法校验 -> UNVERIFIED（“未校验”），不写“已送达”
             task.status = InstallStatus.UNVERIFIED
             task.message = f"未校验：{exc.message}"
             task.raw_output = exc.raw_output
             # P2-2：UNVERIFIED 任务的 progress 不置 1.0（保持传到的真实进度）
+            return False, False  # 服务端能力问题，重传也一样，不重跑
         except FtpError as exc:
             task.status = InstallStatus.FAILED
             task.message = exc.message
             task.raw_output = exc.raw_output
+            return False, is_retryable_ftp_failure(
+                f"{exc.message} {exc.raw_output}")
         except Exception as exc:  # noqa: BLE001
             task.status = InstallStatus.FAILED
             task.message = str(exc)
             task.raw_output = str(exc)
+            return False, is_retryable_ftp_failure(str(exc))
         finally:
             if conn is not None:
                 try:
                     conn.close()
                 except Exception:  # noqa: BLE001
                     pass
-        self._finish_task(task, force=True)
 
     def _finish_task(self, task: InstallTask, force: bool = False) -> None:
         task.ended_at = time.monotonic()
@@ -316,6 +404,7 @@ class FtpPushEngine:
             t.ended_at = 0.0
             t.progress = 0.0
             t.bytes_sent = 0
+            t.attempts = 0  # v5 M4：手动重试后自动重传次数也清零
             t.cancel_requested = False
             # 保留 ftp_tmp_suffix：重传可断点续传已传的 .part
         return failed

@@ -79,6 +79,64 @@ class _BaseWorker(QObject):
 _LIVE_THREADS: list[QThread] = []
 _LIVE_WORKERS: dict[QThread, QObject] = {}
 
+# 应用退出时等后台线程跑完（见 _wait_for_live_threads）。
+_ABOUT_TO_QUIT_INSTALLED = False
+
+
+def _wait_for_live_threads(_live=_LIVE_THREADS) -> None:
+    """QApplication 退出（aboutToQuit）时等还在跑的后台线程结束再走。
+
+    否则解释器收尾会先清掉 _LIVE_THREADS/_LIVE_WORKERS，仍在跑的 QThread
+    被删，Qt 直接 abort（"QThread: Destroyed while thread is still
+    running"，退出码 134/139）。只等有限时间（总计 10 秒），避免网络挂起
+    时卡死退出；超时没跑完的线程随进程退出一起结束。
+    _live 用默认参数捕获列表对象：aboutToQuit 触发时模块字典可能已开始
+    收尾，直接读全局变量会读到 None。"""
+    import time as _time
+    try:
+        threads = list(_live or [])
+    except Exception:
+        return
+    deadline = _time.monotonic() + 10.0
+    for thread in threads:
+        try:
+            if not thread.isRunning():
+                continue
+        except Exception:
+            continue
+        remaining = deadline - _time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            thread.wait(int(remaining * 1000))
+        except Exception:
+            pass
+
+
+def _install_about_to_quit_wait() -> None:
+    """第一个后台线程启动时挂一次退出等待（只挂一次）。
+
+    两条路都要挂：正常退出走 aboutToQuit；解释器直接退出（测试进程、
+    脚本跑完）时 aboutToQuit 根本不触发，靠 atexit 在模块收尾之前等
+    线程跑完。atexit 回调在模块字典被清掉之前执行，所以这里能读到活
+    线程；只等有限时间（总计 10 秒），避免网络挂起时卡死退出。"""
+    global _ABOUT_TO_QUIT_INSTALLED
+    if _ABOUT_TO_QUIT_INSTALLED:
+        return
+    _ABOUT_TO_QUIT_INSTALLED = True
+    try:
+        from PySide6.QtCore import QCoreApplication
+        app = QCoreApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(_wait_for_live_threads)
+    except Exception:
+        pass
+    try:
+        import atexit
+        atexit.register(_wait_for_live_threads)
+    except Exception:
+        pass
+
 
 def run_in_thread(worker: QObject) -> QThread:
     """把 worker 移入 QThread 并启动；返回 thread。
@@ -102,6 +160,7 @@ def run_in_thread(worker: QObject) -> QThread:
     _LIVE_THREADS.append(thread)
     _LIVE_WORKERS[thread] = worker
     thread.start()
+    _install_about_to_quit_wait()
     return thread
 
 
@@ -183,7 +242,22 @@ class DeviceRefreshWorker(_BaseWorker):
             result = core.refresh_devices(
                 cancel=self._cancel,
                 on_progress=lambda d, t: self.progress.emit(d, t))
-            self.devices.emit(result or [])
+            result = result or []
+            # M3：刷新时顺带查电量/剩余空间/Android 版本（并行、单台 5 秒超时，
+            # 查不到放行，不单独加一次刷新、不卡设备列表）。
+            if result and not self.cancelled:
+                from concurrent.futures import ThreadPoolExecutor
+
+                def _extras(dev):
+                    try:
+                        core.get_device_extras(dev)
+                    except Exception:
+                        pass
+
+                with ThreadPoolExecutor(
+                        max_workers=min(4, len(result))) as ex:
+                    list(ex.map(_extras, result))
+            self.devices.emit(result)
         except Exception as exc:
             self.error.emit(str(exc))
         finally:
@@ -199,10 +273,17 @@ class FtpScanWorker(_BaseWorker):
     progress = Signal(int, int, int, float)  # (scanned, total, found_count, elapsed_s)
     scan_finished = Signal(list)
 
-    def __init__(self, subnet: str, port: int = 2121, adb_devices: list | None = None) -> None:
+    def __init__(self, subnet: str, port: int = 2121, adb_devices: list | None = None,
+                 ports: tuple[int, ...] | list[int] | None = None) -> None:
         super().__init__()
         self.subnet = subnet
         self.port = port
+        # M6：扫描端口列表（默认读设置 ftp_scan_ports，即 [2121, 21]）；
+        # 显式传 ports 时优先用它；只传旧式 port 时沿用 (port, 21) 的老口径。
+        if ports is not None:
+            self.ports: tuple[int, ...] = tuple(int(p) for p in ports)
+        else:
+            self.ports = (port, 21) if port != 21 else (21,)
         self.adb_devices = adb_devices or []
         self.started_at = time.time()
         self.last_elapsed = 0.0
@@ -218,7 +299,7 @@ class FtpScanWorker(_BaseWorker):
 
     def run(self) -> None:
         try:
-            ports = (self.port, 21) if self.port != 21 else (21,)
+            ports = tuple(core.get_scan_ports()) if self.ports is None else self.ports
 
             def _on_batch(batch) -> None:
                 for r in batch:
@@ -242,6 +323,102 @@ class FtpScanWorker(_BaseWorker):
             self.error.emit(str(exc))
         finally:
             self.finished.emit()
+
+
+class StoragePrecheckWorker(_BaseWorker):
+    """P2-23：存储空间预检改后台线程（照抄 Tk 的做法），不在 UI 线程同步跑。
+
+    done 发问题列表（空即放行）；预检本身抛错也放行（只记 error，不拦安装）。
+    """
+
+    done = Signal(list)  # [问题文案...]
+
+    def __init__(self, devices, apks) -> None:
+        super().__init__()
+        self.devices = list(devices or [])
+        self.apks = list(apks or [])
+
+    def run(self) -> None:
+        try:
+            problems = core.storage_precheck_parallel(
+                self.devices, self.apks, timeout=5.0)
+            self.done.emit(list(problems or []))
+        except Exception as exc:
+            self.error.emit(str(exc))
+        finally:
+            self.finished.emit()
+
+
+GITHUB_REPO = "aWorlding1/adb-batch-installer"
+GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
+GITHUB_LATEST_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+
+
+def _is_newer_tag(tag: str, current: str) -> bool:
+    """S10：比较 "v5.1.0" 这类 tag 与当前版本。
+
+    新 P2-21：解析失败时不提示（旧逻辑“不同即新版”会把不可解析的 tag
+    当新版报）；含 "-" 的预发布 tag（如 v5.1.0-rc1）一律忽略，不报更新。
+    """
+    tag = (tag or "").strip()
+    if not tag or "-" in tag.lstrip("vV"):
+        return False
+    def _nums(v: str) -> tuple[int, ...] | None:
+        try:
+            return tuple(int(x) for x in v.strip().lstrip("vV").split(".") if x != "")
+        except ValueError:
+            return None
+    t, c = _nums(tag), _nums(current or "")
+    if t is None or c is None:
+        return False
+    return t > c
+
+
+class UpdateCheckWorker(_BaseWorker):
+    """S10：启动/关于页查 GitHub Releases，有新版只发信号提示，绝不下载。
+
+    done 发 (has_update, tag, info)：有新版时 info 是 Releases 页地址；
+    无新版时 tag 为最新 tag、info 为空；失败时 tag 为空、info 是失败原因。
+    """
+
+    done = Signal(bool, str, str)  # (has_update, tag, url_or_error)
+
+    def __init__(self, current_version: str) -> None:
+        super().__init__()
+        self.current_version = current_version or ""
+
+    def run(self) -> None:
+        try:
+            import json
+            import urllib.request
+            req = urllib.request.Request(
+                GITHUB_LATEST_API,
+                headers={"User-Agent": "adb-batch-installer",
+                         "Accept": "application/vnd.github+json"})
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            tag = str(data.get("tag_name") or "")
+            url = str(data.get("html_url") or GITHUB_RELEASES_URL)
+            self._emit_done(_is_newer_tag(tag, self.current_version), tag, url)
+        except Exception as exc:  # noqa: BLE001 - 查不到只提示，不拦启动
+            self._emit_done(False, "", f"检查更新失败：{exc}")
+        finally:
+            self._emit_finished()
+
+    @staticmethod
+    def _safe_emit(fn) -> None:
+        """退出收尾时 worker 可能已被删（RuntimeError: Signal source has
+        been deleted）：吞掉，不让后台线程打 traceback。"""
+        try:
+            fn()
+        except RuntimeError:
+            pass
+
+    def _emit_done(self, newer: bool, tag: str, info: str) -> None:
+        self._safe_emit(lambda: self.done.emit(newer, tag, info))
+
+    def _emit_finished(self) -> None:
+        self._safe_emit(self.finished.emit)
 
 
 class FtpListWorker(_BaseWorker):

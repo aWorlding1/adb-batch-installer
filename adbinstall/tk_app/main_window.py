@@ -33,6 +33,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from ..apk.details import format_apk_details
 from ..core import groups as group_core
 from ..errors import translate_install_failure
+from ..ftp.scanner import get_default_scan_ports
 from ..logging_setup import get_logger
 from ..models import (
     ApkInfo,
@@ -290,6 +291,32 @@ class TkApp:
         self._settings_win: tk.Toplevel | None = None
         self._wifi_win: tk.Toplevel | None = None
         self._ftp_add_win: tk.Toplevel | None = None
+        # v5 M10/P1-11：运行中收到的插拔事件记 pending，跑完补刷；
+        # WiFi 自动重连管理器（核心 WifiReconnectManager，未落地时为 None）。
+        self._pending_devices_refresh = False
+        self._wifi_reconnect = None
+        self._prev_device_status: dict[str, DeviceStatus] = {}
+
+        # v6 M7/S5：扫描合并行（指纹 -> {"iid", "results"}）与已知设备 IP 记忆。
+        self._scan_merged: dict = {}
+        self._scan_group_keys: dict[str, list[str]] = {}
+        self._known_device_ips: dict[str, str] = dict(
+            self._tk_state.get("known_device_ips") or {})
+        # v6 S4：最近 10 次事件里掉线 ≥3 次的设备 id（启动时从 tk_state 恢复）。
+        self._unstable_device_ids: set[str] = set()
+        for _did in list((self._tk_state.get("device_history") or {})):
+            try:
+                if bridge.is_device_unstable(self.store.path, _did):
+                    self._unstable_device_ids.add(_did)
+            except Exception:  # noqa: BLE001
+                pass
+        # v6 M1：本次运行的续跑快照（运行开始时写盘，每完成一个任务更新）。
+        self._resume_snapshot: dict | None = None
+        self._result_device_names: list[str] = []
+        self._dashboard_win: tk.Toplevel | None = None
+        self._apk_groups_win: tk.Toplevel | None = None
+        self._last_effective_theme = ("dark" if self.settings.theme == "Dark"
+                                      else "light")
 
         root.title("ADB 批量安装工具  (Tk 兼容模式 — 未安装 PySide6)")
         root.geometry(f"{self.settings.window_width}x{self.settings.window_height}")
@@ -304,6 +331,14 @@ class TkApp:
         self._schedule_after(150, self._pump_queue)
         self._schedule_after(300, self._check_adb_status)
         self._sync_device_watcher()  # v4 M9：设置里开了才监听，默认关闭
+        self._sync_wifi_reconnect()  # v5 M10：WiFi 掉线自动重连，默认开
+        # v6 P1-5：主题跟随——每 1 秒轮询一次系统主题，变了才重应用
+        # （照抄 Qt qt_app/main_window.py:292-295 的做法）。
+        self._schedule_after(1000, self._poll_system_theme)
+        # v6 P2-16：启动 2 秒后按开关查一次更新（只提示，不下载安装）。
+        self._schedule_after(2000, self._check_update_startup)
+        # v6 M1：启动时若快照有未完成任务，提示是否续跑。
+        self._schedule_after(600, self._check_resume_snapshot)
         self._log("Tk 模式启动。未安装 PySide6 时自动使用本界面；"
                   "安装 PySide6（pip install PySide6）可获得完整版。")
         if getattr(self.store, "corrupt_file", None):
@@ -383,6 +418,9 @@ class TkApp:
                            foreground=p["warn"])
         tree.tag_configure("ok", background=p["row_odd"],
                            foreground=p["ok"])
+        # v5 P1-11：掉线保留的设备标灰（不红不绿，只说明“已断开”）。
+        tree.tag_configure("offline", background=p["row_odd"],
+                           foreground=p["muted"])
 
     def toggle_theme(self):
         self.settings.theme = "Dark" if self.settings.theme != "Dark" else "Light"
@@ -418,12 +456,202 @@ class TkApp:
             self.settings.theme = "Dark"
         else:
             self.settings.theme = "Light"
+        self._last_effective_theme = ("dark" if self.settings.theme == "Dark"
+                                      else "light")
         self._setup_style()
         try:
             self.theme_btn.configure(
                 text="☀ 浅色" if self.settings.theme == "Dark" else "🌙 深色")
         except tk.TclError:
             pass
+
+    def _poll_system_theme(self) -> None:
+        """v6 P1-5：跟随系统主题的真跟随——每 1 秒轮询一次（照抄 Qt
+        qt_app/main_window.py:292-295，变了才重应用）。只在
+        theme_mode == follow_system 时生效；手动浅色/深色下系统切主题
+        不该动应用。每次调用结束再约 1 秒后的下一轮。"""
+        try:
+            if self._closing:
+                return
+            mode = str(getattr(self.settings, "theme_mode", "light")
+                       or "light").strip().lower()
+            if mode == "follow_system":
+                try:
+                    from ..core.system_theme import detect_system_theme
+                    detected = detect_system_theme()
+                except Exception:
+                    detected = None
+                eff = detected if detected in ("light", "dark") else "light"
+                if eff != self._last_effective_theme:
+                    self.settings.theme = "Dark" if eff == "dark" else "Light"
+                    self._last_effective_theme = eff
+                    self._setup_style()
+                    try:
+                        self.theme_btn.configure(
+                            text="☀ 浅色" if self.settings.theme == "Dark"
+                            else "🌙 深色")
+                    except tk.TclError:
+                        pass
+                    self._log(f"系统主题变了，已跟随切换为{'深色' if eff == 'dark' else '浅色'}。")
+        finally:
+            if not self._closing:
+                try:
+                    self._schedule_after(1000, self._poll_system_theme)
+                except tk.TclError:
+                    pass
+
+    # -- v6 P2-16：启动更新检查（只提示，不下载安装；开关在设置里）------
+    def _update_check_enabled(self) -> bool:
+        """启动时检查更新的开关。核心 Settings 里若有同名键（Qt 共用）
+        以它为准；否则读 Tk 专属状态 tk_state.json 的
+        check_update_on_startup（默认开）。"""
+        if hasattr(self.settings, "check_update_on_startup"):
+            try:
+                return bool(getattr(self.settings, "check_update_on_startup"))
+            except Exception:  # noqa: BLE001
+                pass
+        return bool(self._tk_state.get("check_update_on_startup", True))
+
+    def _check_update_startup(self) -> None:
+        """启动 2 秒后在后台查一次 GitHub Releases，有新版只记日志
+        提示，不下载、不自动安装；离线/超时（8 秒）静默跳过，不弹错。"""
+        if not self._update_check_enabled():
+            return
+
+        def _work():
+            try:
+                import json as _json
+                import urllib.request
+
+                from .. import __version__
+
+                req = urllib.request.Request(
+                    "https://api.github.com/repos/aWorlding1/adb-batch-installer"
+                    "/releases/latest",
+                    headers={"User-Agent": "adb-batch-installer-tk"})
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    data = _json.loads(resp.read().decode("utf-8"))
+                tag = str(data.get("tag_name") or "").lstrip("v")
+
+                def _ver(s: str) -> tuple:
+                    out = []
+                    for part in str(s).split("."):
+                        try:
+                            out.append(int(part))
+                        except ValueError:
+                            out.append(0)
+                    return tuple(out)
+
+                if tag and _ver(tag) > _ver(__version__):
+                    self.event_q.put({"kind": "log", "text":
+                                      f"有新版 v{tag}（当前 v{__version__}），"
+                                      "去 GitHub Releases 下载（只提示，不自动下载安装）。"})
+                elif tag:
+                    self.event_q.put({"kind": "log", "text":
+                                      f"已是最新版（当前 v{__version__}，最新 v{tag}）。"})
+            except Exception as exc:  # noqa: BLE001 - 查更新失败不拦启动
+                log.debug("启动更新检查失败（可忽略）：%s", exc)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    # -- v6 M1：断网/断电续跑 ------------------------------------------------
+    def _check_resume_snapshot(self) -> None:
+        """启动时若快照有未完成任务，弹提示“上次有 N 个任务没跑完，
+        要不要继续？”；只续跑没跑完的。"""
+        if self._closing or self.running:
+            return
+        try:
+            snapshot = bridge.load_resume_snapshot(self.store.path)
+        except Exception:  # noqa: BLE001
+            return
+        if not snapshot:
+            return
+        pending = bridge.pending_count(snapshot)
+        if pending <= 0:
+            bridge.clear_resume_snapshot(self.store.path)
+            return
+        if not messagebox.askyesno(
+                "上次有任务没跑完",
+                f"上次有 {pending} 个任务没跑完，要不要继续？\n"
+                "（只续跑没跑完的，已完成的不会重跑；设备不在了标灰、"
+                "APK 挪走了标红，确认后才跑。）"):
+            bridge.clear_resume_snapshot(self.store.path)
+            self._log("已放弃上次未完成的任务（快照已清除）。")
+            return
+        self._resume_from_snapshot(snapshot)
+
+    def _resume_from_snapshot(self, snapshot: dict) -> dict:
+        """按快照恢复选中态并开跑。返回 {"resumed", "missing_devices",
+        "missing_apks"}；设备不在了 / APK 挪走了的列出来，不静默跳过。"""
+        pending_tasks = [t for t in (snapshot.get("tasks") or [])
+                         if isinstance(t, dict)
+                         and t.get("state", t.get("status")) == "pending"]
+        missing_devices: list[str] = []
+        missing_apks: list[str] = []
+        resumed = 0
+        all_devices = list(self.devices) + list(self.ftp_devices)
+        for t in pending_tasks:
+            dev = next((d for d in all_devices if d.id == t.get("device_id")), None)
+            if dev is None:
+                name = (t.get("device_label") or t.get("device_name")
+                        or t.get("device_id") or "未知设备")
+                if name not in missing_devices:
+                    missing_devices.append(name)
+                continue
+            apk_path = t.get("apk_path") or ""
+            apk = next((a for a in self.apks if a.path == apk_path), None)
+            if apk is None:
+                if apk_path and Path(apk_path).is_file():
+                    try:
+                        apk = bridge.parse_apk_file(apk_path)
+                    except Exception:  # noqa: BLE001
+                        apk = None
+                    if apk is not None:
+                        apk.is_selected = True
+                        self.apks.append(apk)
+                if apk is None:
+                    label = t.get("package") or Path(apk_path).name or apk_path
+                    if label not in missing_apks:
+                        missing_apks.append(label)
+                    continue
+            dev.is_selected = True
+            apk.is_selected = True
+            resumed += 1
+        mode = str(snapshot.get("mode") or "").lower()
+        if mode == "adb":
+            self.mode = InstallMode.ADB
+        elif mode == "ftp":
+            self.mode = InstallMode.FTP
+        self._apply_mode_ui()
+        self._rebuild_devices()
+        self._rebuild_apks()
+        detail = f"续跑上次未完成的 {resumed} 个任务。"
+        if missing_devices:
+            detail += "\n设备不在了（本次不跑）：\n" + "\n".join(missing_devices[:10])
+        if missing_apks:
+            detail += "\nAPK 挪走了（本次不跑，列表里标红）：\n" + "\n".join(missing_apks[:10])
+            for label in missing_apks:
+                for t in pending_tasks:
+                    if (t.get("package") or Path(t.get("apk_path") or "").name) == label:
+                        p = t.get("apk_path") or ""
+                        if p and not any(a.path == p for a in self.apks):
+                            self.apks.append(ApkInfo(
+                                path=p, file_name=Path(p).name, file_size=0,
+                                parse_status=ParseStatus.FAILED,
+                                parse_error="文件已挪走/找不到"))
+            self._rebuild_apks()
+        self._log(detail)
+        if resumed:
+            if missing_devices or missing_apks:
+                if not messagebox.askyesno("续跑上次", detail + "\n\n确认只跑能匹配上的任务吗？"):
+                    return {"resumed": 0, "missing_devices": missing_devices,
+                            "missing_apks": missing_apks}
+            self._start_run()
+        else:
+            messagebox.showinfo("续跑上次", detail + "\n\n没有能跑的任务，快照已清除。")
+            bridge.clear_resume_snapshot(self.store.path)
+        return {"resumed": resumed, "missing_devices": missing_devices,
+                "missing_apks": missing_apks}
 
     def _sync_device_watcher(self) -> None:
         """v4 M9：按设置启停 adb track-devices 监听（默认关闭）。
@@ -455,6 +683,144 @@ class TkApp:
             except Exception:
                 pass
             self._device_watcher = None
+
+    # -- v5 M10：WiFi 自动重连 -------------------------------------------
+    def _wifi_reconnect_enabled(self) -> bool:
+        """WiFi 自动重连开关（默认开）。读核心 Settings 的
+        wifi_reconnect_enabled，与 Qt 共用同一份设置；旧版存在 Tk 专属
+        状态 tk_state.json 里的值只作一次性回落。"""
+        if hasattr(self.settings, "wifi_reconnect_enabled"):
+            return bool(self.settings.wifi_reconnect_enabled)
+        return bool(self._tk_state.get("wifi_auto_reconnect", True))
+
+    def _wifi_reconnect_connect(self, device: DeviceInfo) -> bool:
+        """WifiReconnectManager 的 connect_fn(device) -> bool：同步调
+        核心 DeviceManager.connect_wifi()，成功返 True。管理器在自己
+        的后台线程里按退避重试，本函数只做一次连接尝试。"""
+        mgr = self.device_manager
+        if mgr is None or not self._adb_path:
+            return False
+        addr = device.id if ":" in (device.id or "") else (
+            device.wifi_ip or device.id)
+        try:
+            return mgr.connect_wifi(addr) is not None
+        except Exception as exc:  # noqa: BLE001 - 连接失败即 False，管理器继续退避
+            log.debug("WiFi 自动重连 %s 失败：%s", device.id, exc)
+            return False
+
+    def _sync_wifi_reconnect(self) -> None:
+        """按开关（重）建 WifiReconnectManager；关了或核心未提供时为 None。
+        旧管理器先 stop()，不留后台重试线程。"""
+        old = self._wifi_reconnect
+        if old is not None:
+            try:
+                old.stop()
+            except Exception:
+                pass
+            self._wifi_reconnect = None
+        if not self._wifi_reconnect_enabled():
+            return
+        self._wifi_reconnect = bridge.make_wifi_reconnect_manager(
+            self._wifi_reconnect_connect, self.event_q, enabled=True)
+
+    def _notify_wifi_offline(self, dev: DeviceInfo) -> None:
+        """设备刷新后发现 WiFi 设备由在线变离线 → 交给重连管理器追踪。
+
+        v6 新 P2-7：只有真正的 OFFLINE 才算掉线；unauthorized /
+        no permissions / unknown（未授权、无权限、未知状态）不当掉线，
+        不烧掉 5 次重连——这类状态走授权提示分支。"""
+        mgr = self._wifi_reconnect
+        if mgr is None:
+            return
+        status = getattr(dev, "status", None)
+        if status != DeviceStatus.OFFLINE:
+            return
+        try:
+            mgr.device_offline(dev)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("通知 WiFi 掉线失败：%s", exc)
+
+    def _notify_wifi_online(self, dev: DeviceInfo) -> None:
+        """WiFi 设备回到在线 → 告诉重连管理器停手（别再重试这台）。"""
+        mgr = self._wifi_reconnect
+        if mgr is None:
+            return
+        try:
+            mgr.device_online(dev)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("通知 WiFi 上线失败：%s", exc)
+
+    def _notify_wifi_manual_disconnect(self, devices) -> None:
+        """用户手动断开的 WiFi 设备 → 重连管理器不追（M10 红线）。"""
+        mgr = self._wifi_reconnect
+        if mgr is None:
+            return
+        for dev in (devices or []):
+            try:
+                mgr.device_disconnected_manually(dev)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("通知手动断开失败：%s", exc)
+
+    # -- v5 P1-9（G-9）：“关于”弹窗 ---------------------------------------
+    def _about_dialog(self):
+        """版本号 + GitHub 地址 + MIT 声明。版本号取 adbinstall.__version__
+        （单一来源），与打包产物一致。v6 P2-16：另附自检摘要（含 CI 状态项：
+        工作流文件在不在、版本号三处一致否）。"""
+        from .. import __version__
+
+        win = tk.Toplevel(self.root)
+        win.title("关于")
+        win.geometry("520x480")
+        win.transient(self.root)
+        ttk.Label(win, text="ADB 批量安装工具",
+                  font=("", 14, "bold")).pack(anchor=tk.W, padx=14, pady=(12, 0))
+        ttk.Label(win, text=f"版本：v{__version__}（Tk 兼容模式）",
+                  wraplength=480, justify=tk.LEFT).pack(anchor=tk.W, padx=14,
+                                                       pady=(6, 0))
+        ttk.Label(win, text="项目地址：https://github.com/aWorlding1/adb-batch-installer",
+                  wraplength=480, justify=tk.LEFT).pack(anchor=tk.W, padx=14,
+                                                       pady=(6, 0))
+        ttk.Label(win, text="开源协议：MIT License",
+                  wraplength=480, justify=tk.LEFT).pack(anchor=tk.W, padx=14,
+                                                       pady=(6, 0))
+        ttk.Label(win, text="批量安装 APK 到多台 Android 设备（ADB / FTP 推包）。",
+                  wraplength=480, justify=tk.LEFT).pack(anchor=tk.W, padx=14,
+                                                       pady=(6, 0))
+        ttk.Label(win, text="自检摘要", font=("", 11, "bold")).pack(
+            anchor=tk.W, padx=14, pady=(10, 0))
+        try:
+            checks = bridge.self_check_summary(app_root=self.app_root,
+                                               settings_store=self.store)
+        except Exception as exc:  # noqa: BLE001
+            checks = [{"name": "自检", "ok": False, "detail": f"自检失败：{exc}"}]
+        for c in checks:
+            mark = "✓" if c.get("ok") else "✗"
+            ttk.Label(win, text=f"{mark} {c.get('name')}：{c.get('detail')}",
+                      wraplength=480, justify=tk.LEFT).pack(
+                          anchor=tk.W, padx=14, pady=(2, 0))
+        ttk.Label(win, text="更新检查：启动时查一次 GitHub Releases，有新版只提示，"
+                            "不自动下载安装；开关在“设置 → 启动时检查更新”。",
+                  wraplength=480, justify=tk.LEFT).pack(anchor=tk.W, padx=14,
+                                                       pady=(8, 0))
+        ttk.Button(win, text="关闭", command=win.destroy).pack(pady=12)
+
+    def _settings_snapshot(self) -> dict:
+        """v5 M9：打包失败日志时随附的设置快照（白名单字段，无密码）。"""
+        s = self.settings
+        return {
+            "install_mode": getattr(s, "install_mode", ""),
+            "usb_concurrency": getattr(s, "usb_concurrency", None),
+            "wifi_concurrency": getattr(s, "wifi_concurrency", None),
+            "ftp_concurrency": getattr(s, "ftp_concurrency", None),
+            "global_concurrency": getattr(s, "global_concurrency", None),
+            "timeout_multiplier": getattr(s, "timeout_multiplier", 1.0),
+            "auto_retry_failed": getattr(s, "auto_retry_failed", True),
+            "ftp_scan_ports": list(getattr(s, "ftp_scan_ports", [2121, 21])),
+            "install_replace": getattr(s, "install_replace", None),
+            "grant_permissions": getattr(s, "grant_permissions", None),
+            "allow_downgrade": getattr(s, "allow_downgrade", None),
+            "ftp_speed_limit_mbps": getattr(s, "ftp_speed_limit_mbps", None),
+        }
 
     def _save_tk_state(self):
         bridge.save_tk_state(self._tk_state, self.store.path)
@@ -510,6 +876,9 @@ class TkApp:
             top, text="🌙 深色" if self.settings.theme != "Dark" else "☀ 浅色",
             command=self.toggle_theme)
         self.theme_btn.pack(side=tk.RIGHT)
+        # v5 P1-9（G-9）：“关于”弹窗入口（版本号 + GitHub 地址 + MIT 声明）。
+        ttk.Button(top, text="关于", command=self._about_dialog).pack(
+            side=tk.RIGHT, padx=5)
         ttk.Button(top, text="ADB 路径…", command=self._settings_dialog).pack(
             side=tk.RIGHT, padx=5)
         ttk.Button(top, text="设置", command=self._settings_dialog).pack(side=tk.RIGHT)
@@ -567,6 +936,14 @@ class TkApp:
                    command=self._save_preset_dialog).pack(side=tk.LEFT, padx=4)
         ttk.Button(presetbar, text="删除预设",
                    command=self._delete_preset).pack(side=tk.LEFT)
+        # v6 新 P1-2：预设/历史导出导入（调核心 bundle.py）。
+        ttk.Button(presetbar, text="导出预设…",
+                   command=self._export_bundle).pack(side=tk.LEFT, padx=4)
+        ttk.Button(presetbar, text="导入预设…",
+                   command=self._import_bundle).pack(side=tk.LEFT)
+        # v6 M6：统计仪表盘（只读弹窗）。
+        ttk.Button(presetbar, text="仪表盘…",
+                   command=self._dashboard_dialog).pack(side=tk.LEFT, padx=4)
         # S6：首页“重跑上次”——无历史记录时标灰（见 _update_rerun_last_state）。
         self.rerun_last_btn = ttk.Button(presetbar, text="重跑上次",
                                          command=self._rerun_last)
@@ -588,6 +965,15 @@ class TkApp:
                       "仅看未校验", "仅看成功 / 已送达"), state="readonly",
                      width=16).pack(side=tk.LEFT, padx=8)
         self.filter_var.trace_add("write", lambda *a: self._rebuild_results())
+        # v6 S7：结果表按设备筛选（下拉选一台，只看它的任务；与状态筛选叠加）。
+        ttk.Label(rhead, text="设备").pack(side=tk.LEFT)
+        self.result_device_var = tk.StringVar(value="全部")
+        self.result_device_cb = ttk.Combobox(
+            rhead, textvariable=self.result_device_var, values=("全部",),
+            state="readonly", width=14)
+        self.result_device_cb.pack(side=tk.LEFT, padx=4)
+        self.result_device_var.trace_add(
+            "write", lambda *a: self._rebuild_results())
         # S7：结果表搜索框（设备/APK/包名/状态）。
         self.result_search_var = tk.StringVar(value="")
         search_entry = ttk.Entry(rhead, textvariable=self.result_search_var,
@@ -602,6 +988,11 @@ class TkApp:
         ttk.Button(rhead, text="跳过选中项",
                    command=self._skip_selected_results).pack(side=tk.RIGHT)
         ttk.Button(rhead, text="仅重试失败项", command=self._retry_failed).pack(side=tk.RIGHT)
+        # v5 M9：失败日志一键打包（无失败任务时置灰，见 _update_pack_failure_state）。
+        self.pack_fail_btn = ttk.Button(rhead, text="打包失败日志",
+                                        command=self._pack_failure_log,
+                                        state=tk.DISABLED)
+        self.pack_fail_btn.pack(side=tk.RIGHT, padx=5)
         ttk.Button(rhead, text="导出 CSV", command=self._export_csv).pack(side=tk.RIGHT,
                                                                           padx=5)
         self.result_tree = ttk.Treeview(
@@ -698,10 +1089,11 @@ class TkApp:
         ttk.Label(pane, text="点整行即可勾选 / 取消勾选；双击改备注。",
                   style="CardMuted.TLabel").pack(anchor=tk.W)
         self.device_tree = ttk.Treeview(
-            pane, columns=("sel", "name", "conn", "status", "id"),
+            pane, columns=("sel", "name", "conn", "status", "extras", "id"),
             show="headings", selectmode="extended")
         for cid, title, width in (("sel", "选择", 44), ("name", "设备", 150),
                                   ("conn", "连接", 62), ("status", "状态", 74),
+                                  ("extras", "电量 / 剩余空间", 150),
                                   ("id", "序列号 / IP", 170)):
             self.device_tree.heading(cid, text=title)
             self.device_tree.column(cid, width=width, stretch=(cid == "name"))
@@ -785,6 +1177,8 @@ class TkApp:
         ttk.Button(btns, text="移除选中", command=self._remove_selected_apks).pack(side=tk.LEFT)
         ttk.Button(btns, text="清空全部", command=self._clear_apks).pack(side=tk.LEFT,
                                                                         padx=4)
+        # v6 M5：APK 组入口（最小可用：一键加一组、组列表查看/新建/删除）。
+        ttk.Button(btns, text="APK 组…", command=self._apk_groups_dialog).pack(side=tk.LEFT)
         # M7：详情按钮（与双击行等价；只读文本展示同样 8 项）
         ttk.Button(btns, text="详情", command=self._show_apk_details).pack(side=tk.LEFT)
         self.apk_search_var = tk.StringVar(value="")
@@ -916,6 +1310,42 @@ class TkApp:
         self._last_click[name] = (item_id, now)
         return False
 
+    def _device_extras_text(self, dev: DeviceInfo) -> tuple[str, str]:
+        """v5 M3：设备卡片电量/剩余空间文案 + 级别。
+
+        返回 (文案, 级别)：级别 "ok" / "warn"（电量 <15%）/ "bad"
+        （电量 <5%，或剩余空间装不下已选 APK 总大小）。
+        电量/空间未知时写“未知”，不拦、不标红。纯展示逻辑，可直接测试。"""
+        total = sum(a.file_size for a in self.apks if a.is_selected)
+        parts: list[str] = []
+        level = "ok"
+        batt = getattr(dev, "battery_level", None)
+        if batt is None:
+            parts.append("电量未知")
+        else:
+            parts.append(f"🔋 {batt}%")
+            if batt < 5:
+                level = "bad"
+            elif batt < 15:
+                level = "warn"
+        free = getattr(dev, "free_space_bytes", None)
+        if free is None:
+            parts.append("剩余未知")
+        else:
+            parts.append(f"剩余 {format_size(free)}")
+            if total and free < total:
+                level = "bad"
+                parts.append("空间不足")
+        return " · ".join(parts), level
+
+    def _fetch_device_extras(self) -> None:
+        """v5 M3：刷新设备后顺带查电量/剩余空间（后台线程，查不到放行
+        不卡列表；结果回来发 device_extras 事件重绘列表）。"""
+        if self.device_manager is None:
+            return
+        bridge.fetch_device_extras_thread(
+            self.device_manager, list(self._current_devices()), self.event_q)
+
     def _rebuild_devices(self):
         tree = self.device_tree
         tree.delete(*tree.get_children())
@@ -941,13 +1371,27 @@ class TkApp:
             dev_groups = list(getattr(dev, "groups", None) or [])
             if dev_groups:
                 name = f"{name} [{ '、'.join(dev_groups)}]"
+            # v6 S4：最近总掉线的设备在列表里标“连接不稳定”。
+            if dev.id in self._unstable_device_ids:
+                name = f"{name} [连接不稳定]"
+            # v5 M3：电量/剩余空间常驻展示；v5 P1-11：掉线设备标灰保留。
+            extras_text, extras_level = self._device_extras_text(dev)
+            if dev.status == DeviceStatus.OFFLINE:
+                tag = "offline"
+            elif extras_level == "bad":
+                tag = "failed"
+            elif extras_level == "warn":
+                tag = "pushed"
+            else:
+                tag = "even" if idx % 2 == 0 else "odd"
             tree.insert("", tk.END, iid=dev.id, values=(
                 "☑" if dev.is_selected else "☐",
                 name,
                 {"USB": "USB", "WIFI": "WiFi",
                  "FTP_ONLY": "FTP"}.get(dev.connection_type.value, dev.connection_type.value),
                 STATUS_TEXT.get(dev.status, dev.status.value),
-                dev.serial_or_ip), tags=("even" if idx % 2 == 0 else "odd",))
+                extras_text,
+                dev.serial_or_ip), tags=(tag,))
             idx += 1
         self._update_counts()
         self._update_empty_states()
@@ -993,6 +1437,76 @@ class TkApp:
         self.status_var.set(
             f"已{'全选' if value else '取消选择'}分组“{group_filter}”的设备。")
 
+    def _assign_device_groups(self, dev: DeviceInfo, chosen: list[str]) -> list[str]:
+        """v6 新 P1-1：把设备放进分组。调 set_device_groups 之前，对未定义
+        的名先建组（核心 groups.ensure_groups 若已落地就用它，否则逐个
+        调 add_group），否则新分组名会被 set_device_groups 静默丢弃。
+        返回实际设上的分组。"""
+        chosen = [str(g).strip() for g in (chosen or []) if str(g).strip()]
+        defined = group_core.list_groups(self.settings)
+        defined_keys = {str(g).casefold() for g in defined}
+        new_names = [g for g in chosen if g.casefold() not in defined_keys]
+        if new_names:
+            ensure = getattr(group_core, "ensure_groups", None)
+            if callable(ensure):
+                try:
+                    ensure(self.settings, new_names)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("ensure_groups 调用失败，逐个建组：%s", exc)
+                    for g in new_names:
+                        group_core.add_group(self.settings, g)
+            else:
+                for g in new_names:
+                    group_core.add_group(self.settings, g)
+        return group_core.set_device_groups(
+            self.settings, dev.id, chosen,
+            devices=list(self.devices) + list(self.ftp_devices))
+
+    def _note_device_event(self, device_id: str, event: str) -> None:
+        """v6 S4：记一台设备一次上下线，并刷新“连接不稳定”标记。"""
+        try:
+            bridge.record_device_event(self.store.path, device_id, event)
+            if bridge.is_device_unstable(self.store.path, device_id):
+                self._unstable_device_ids.add(device_id)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("记设备上下线失败：%s", exc)
+
+    def _device_details_dialog(self, dev: DeviceInfo) -> None:
+        """v6 S4/S5：设备详情——最近上下线 + 是否总掉线 + 已知 IP。"""
+        win = tk.Toplevel(self.root)
+        win.title(f"设备详情：{dev.display_name}")
+        win.geometry("520x380")
+        win.transient(self.root)
+        text = tk.Text(win, wrap=tk.WORD)
+        lines = [f"设备：{dev.display_name}",
+                 f"ID：{dev.id}",
+                 f"状态：{STATUS_TEXT.get(dev.status, dev.status.value)}",
+                 f"连接：{dev.connection_type.value}",
+                 f"分组：{'、'.join(getattr(dev, 'groups', None) or []) or '未分组'}",
+                 f"备注：{dev.remark or '—'}"]
+        extras_text, _level = self._device_extras_text(dev)
+        lines.append(f"电量 / 剩余空间：{extras_text}")
+        unstable = dev.id in self._unstable_device_ids
+        lines.append("连接稳定性：" + ("连接不稳定（最近总掉线）" if unstable else "正常"))
+        known_ip = self._known_device_ips.get(dev.id) or dev.wifi_ip or ""
+        lines.append(f"上次扫到的 IP：{known_ip or '—'}")
+        lines.append("")
+        lines.append("最近上下线（最近 10 次）：")
+        try:
+            events = bridge.recent_device_events(self.store.path, dev.id, limit=10)
+        except Exception:  # noqa: BLE001
+            events = []
+        if not events:
+            lines.append("（暂无记录）")
+        for e in events:
+            ts = time.strftime("%m-%d %H:%M:%S",
+                               time.localtime(e.get("ts", 0)))
+            lines.append(f"  {ts}  {'上线' if e.get('event') == 'online' else '掉线'}")
+        text.insert("1.0", "\n".join(lines))
+        text.configure(state=tk.DISABLED)
+        text.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        ttk.Button(win, text="关闭", command=win.destroy).pack(pady=(0, 10))
+
     def _set_device_groups_dialog(self, dev: DeviceInfo) -> None:
         """右键“设置分组…”：多选框 + 可当场新建分组（Tk 最小可用版）。"""
         win = tk.Toplevel(self.root)
@@ -1016,12 +1530,14 @@ class TkApp:
             new = new_var.get().strip()
             if new and new not in chosen:
                 chosen.append(new)
-            group_core.set_device_groups(self.settings, dev.id, chosen,
-                                         devices=list(self.devices)
-                                         + list(self.ftp_devices))
+            # v6 新 P1-1：先建组再分配（见 _assign_device_groups），
+            # 否则新分组名会被 set_device_groups 静默丢弃。
+            applied = self._assign_device_groups(dev, chosen)
             self._save_settings()
             self._refresh_group_filter()
             self._rebuild_devices()
+            self.status_var.set(f"已把设备“{dev.display_name}”加入分组："
+                                + ("、".join(applied) if applied else "（未分组）"))
             win.destroy()
 
         btns = ttk.Frame(win)
@@ -1148,6 +1664,8 @@ class TkApp:
         if dev is None:
             return
         menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label="设备详情…",
+                         command=lambda: self._device_details_dialog(dev))
         menu.add_command(label="改备注名",
                          command=lambda: self._on_device_double_click(event))
         # v4 M4：右键设分组（Tk 侧唯一的分组分配入口；管理增删改名走 Qt 设置弹窗，
@@ -1226,6 +1744,8 @@ class TkApp:
         if self.device_manager is None:
             self.status_var.set("设备管理核心不可用，暂不能断开设备。")
             return
+        # v5 M10：手动断开先告诉重连管理器，别随后又自动连回去。
+        self._notify_wifi_manual_disconnect(targets)
         threading.Thread(target=bridge.disconnect_wifi_thread,
                          args=(self.device_manager, targets, self.event_q),
                          daemon=True).start()
@@ -1239,13 +1759,17 @@ class TkApp:
                 return
         if self.scanning:
             return
+        # v6 M6（G-2）：扫描端口唯一来源是设置里的 ftp_scan_ports 列表
+        # （与 Qt 同款 get_default_scan_ports），不再写死 (port, 21)，
+        # 也不再读扫描框里那个单端口输入框——它只作展示。
         try:
-            port = int(self.scan_port_var.get())
-            if not 1 <= port <= 65535:
-                raise ValueError
-        except ValueError:
-            messagebox.showwarning("端口不对", "端口应在 1–65535 之间。")
-            return
+            ports = tuple(get_default_scan_ports(self.settings))
+        except Exception:  # noqa: BLE001
+            ports = tuple(getattr(self.settings, "ftp_scan_ports", [2121, 21])
+                          or [2121, 21])
+        if not ports:
+            ports = (2121, 21)
+        self._scan_ports = ports
         subnet = self.subnet_var.get().strip()
         if not subnet:
             subnet, _ip = bridge.local_subnet()
@@ -1262,12 +1786,17 @@ class TkApp:
         self._scan_started = time.monotonic()
         self.scan_btn.configure(state=tk.DISABLED)
         self.scan_cancel_btn.configure(state=tk.NORMAL)
-        self.scan_status_var.set(f"正在扫描 {subnet}（先 2121 后 21）…")
+        ports_text = ", ".join(str(p) for p in ports)
+        self.scan_port_var.set(ports_text)
+        # v6 M6：状态栏文案跟随实际端口列表；端口超 5 个时给耗时提示。
+        hint = ("（端口较多，耗时可能较长）" if len(ports) > 5 else "")
+        self.scan_status_var.set(f"正在扫端口：{ports_text} · 正在扫描 {subnet}…{hint}")
         threading.Thread(target=bridge.scan_subnet_thread,
-                         args=(subnet, port, self.event_q, self._scan_cancel,
+                         args=(subnet, ports[0], self.event_q, self._scan_cancel,
                                self.settings.scan_workers,
                                self.settings.scan_tcp_timeout,
                                list(self.devices)),
+                         kwargs={"ports": ports},
                          daemon=True).start()
 
     def _cancel_scan(self):
@@ -1284,20 +1813,24 @@ class TkApp:
             return
         added = 0
         for iid in sel:
-            result = self.scan_found.get(iid)
-            if result is None:
-                continue
-            if any(d.id == result.key for d in self.ftp_devices):
-                continue
-            ep = FtpEndpoint(host=result.host, port=result.port,
-                             auth_required=result.auth_required,
-                             last_seen_at=time.time())
-            self.ftp_endpoints[ep.key] = ep
-            self.ftp_devices.append(DeviceInfo(
-                id=ep.key, connection_type=ConnectionType.FTP_ONLY,
-                model="", wifi_ip=result.host, is_online=True, is_selected=True,
-                status=DeviceStatus.ONLINE, ftp_endpoint_key=ep.key))
-            added += 1
+            # v6 M7：合并行对应多个扫描结果（两个 IP），逐个加入；
+            # 普通行只对应一个结果。
+            keys = self._scan_group_keys.get(iid, [iid])
+            for key in keys:
+                result = self.scan_found.get(key)
+                if result is None:
+                    continue
+                if any(d.id == result.key for d in self.ftp_devices):
+                    continue
+                ep = FtpEndpoint(host=result.host, port=result.port,
+                                 auth_required=result.auth_required,
+                                 last_seen_at=time.time())
+                self.ftp_endpoints[ep.key] = ep
+                self.ftp_devices.append(DeviceInfo(
+                    id=ep.key, connection_type=ConnectionType.FTP_ONLY,
+                    model="", wifi_ip=result.host, is_online=True, is_selected=True,
+                    status=DeviceStatus.ONLINE, ftp_endpoint_key=ep.key))
+                added += 1
         if added:
             self._save_ftp_endpoints()
             self._rebuild_devices()
@@ -1404,13 +1937,18 @@ class TkApp:
             name = apk.app_name or apk.file_name
             if apk.is_split:
                 name = f"{name} [分包]"
+            # v6 M5：组内 APK 文件挪走了标红（不静默跳过）。
+            missing = not Path(apk.path).is_file()
+            if missing:
+                name = f"{name} （文件已挪走）"
             tree.insert("", tk.END, iid=apk.path, values=(
                 "☑" if apk.is_selected else "☐",
                 name,
                 version,
                 format_size(apk.file_size),
                 apk.package_name or "—"),
-                tags=("even" if idx % 2 == 0 else "odd",))
+                tags=(("failed",) if missing
+                      else ("even" if idx % 2 == 0 else "odd",)))
             idx += 1
         self._update_counts()
         self._update_empty_states()
@@ -1814,6 +2352,9 @@ class TkApp:
             "allow_test_packages": tk.BooleanVar(value=s.allow_test_packages),
             "launch_after_install": tk.BooleanVar(value=s.launch_after_install),
             "ftp_remember_password": tk.BooleanVar(value=s.ftp_remember_password),
+            # v5 M4：失败自动重跑一次（超时/瞬断类，签名/空间/降级类永不重跑），默认开。
+            "auto_retry_failed": tk.BooleanVar(
+                value=bool(getattr(s, "auto_retry_failed", True))),
         }
         ttk.Label(win, text="安装选项", font=("", 11, "bold")).pack(anchor=tk.W,
                                                               padx=10, pady=(10, 0))
@@ -1825,6 +2366,17 @@ class TkApp:
                 ("launch_after_install", "安装后启动（默认关；多台设备会同时打开应用）")):
             ttk.Checkbutton(win, text=text, variable=vars_[key]).pack(anchor=tk.W,
                                                                      padx=10)
+        ttk.Checkbutton(win, text="失败自动重跑一次（超时/瞬断类才重跑，默认开）",
+                        variable=vars_["auto_retry_failed"]).pack(anchor=tk.W,
+                                                                 padx=10)
+        # v5 M5：超时倍率（0.5–2，默认 1），填错时保存会弹框提示并不保存。
+        tm_row = ttk.Frame(win)
+        tm_row.pack(fill=tk.X, padx=10, pady=2)
+        ttk.Label(tm_row, text="超时倍率（0.5–2，默认 1）").pack(side=tk.LEFT)
+        timeout_mult_var = tk.StringVar(
+            value=str(getattr(s, "timeout_multiplier", 1.0)))
+        ttk.Entry(tm_row, textvariable=timeout_mult_var, width=8).pack(
+            side=tk.LEFT, padx=4)
         ttk.Label(win, text="并发", font=("", 11, "bold")).pack(anchor=tk.W,
                                                             padx=10, pady=(10, 0))
         spins: dict[str, tk.Spinbox] = {}
@@ -1885,6 +2437,16 @@ class TkApp:
         ttk.Label(scan_row, text="单点超时（秒）").pack(side=tk.LEFT)
         scan_t_var = tk.StringVar(value=str(s.scan_tcp_timeout))
         ttk.Entry(scan_row, textvariable=scan_t_var, width=6).pack(side=tk.LEFT, padx=4)
+        # v5 M6：扫描端口列表（逗号分隔，默认 2121, 21；每项 1–65535，
+        # 填错时保存会弹框提示并不保存）。
+        ports_row = ttk.Frame(win)
+        ports_row.pack(fill=tk.X, padx=10, pady=2)
+        ttk.Label(ports_row, text="扫描端口（逗号分隔）").pack(side=tk.LEFT)
+        ports_var = tk.StringVar(
+            value=", ".join(str(p) for p in
+                            getattr(s, "ftp_scan_ports", [2121, 21])))
+        ttk.Entry(ports_row, textvariable=ports_var, width=20).pack(
+            side=tk.LEFT, padx=4)
         # v4 M9/M10：外观与设备（跟随系统主题 + USB 插拔自动刷新）。
         ttk.Label(win, text="外观与设备", font=("", 11, "bold")).pack(anchor=tk.W,
                                                                 padx=10, pady=(10, 0))
@@ -1897,16 +2459,57 @@ class TkApp:
         ttk.Combobox(theme_row, textvariable=theme_var, width=10,
                      state="readonly",
                      values=["跟随系统", "浅色", "深色"]).pack(side=tk.LEFT, padx=4)
+        # v6 P1-5：跟随系统时每 1 秒轮询一次系统主题，变了自动切换
+        # （照抄 Qt 的 1 秒轮询；Tk 深色仍为简化版，只换表格与背景色）。
+        ttk.Label(win, text="跟随系统：每 1 秒轮询一次，系统切深色/浅色后自动跟随。",
+                  wraplength=480, justify=tk.LEFT).pack(anchor=tk.W, padx=10)
+        # v6 P2-16：启动更新检查开关（默认开；关了启动时不联网查新版）。
+        # 核心 Settings 里目前没有同名键（Qt 也没有），先存在 Tk 专属状态
+        # tk_state.json 的 check_update_on_startup；核心补了同名键后
+        # _update_check_enabled() 会优先读核心键。
+        update_check_var = tk.BooleanVar(value=self._update_check_enabled())
+        ttk.Checkbutton(win, text="启动时检查更新（有新版只提示，不自动下载安装；默认开）",
+                        variable=update_check_var).pack(anchor=tk.W, padx=10)
+        # v6 S2：空间不足时拦截还是只提示（默认只提示，确认后仍可继续）。
+        storage_block_var = tk.BooleanVar(
+            value=bool(self._tk_state.get("storage_intercept", False)))
+        ttk.Checkbutton(win, text="空间不足时直接拦截安装（默认只提示，确认后仍可继续）",
+                        variable=storage_block_var).pack(anchor=tk.W, padx=10)
         track_var = tk.BooleanVar(
             value=bool(getattr(s, "track_devices_enabled", False)))
         ttk.Checkbutton(win, text="USB 插拔自动刷新（插上线就自动刷新设备列表；默认关闭）",
                         variable=track_var).pack(anchor=tk.W, padx=10)
+        # v5 M10：WiFi 自动重连开关（默认开；开关存在 Tk 专属状态里）。
+        wifi_reconnect_var = tk.BooleanVar(
+            value=self._wifi_reconnect_enabled())
+        ttk.Checkbutton(win, text="WiFi 断线自动重连（掉线后按 30/60/120 秒退避重试，最多 5 次；默认开）",
+                        variable=wifi_reconnect_var).pack(anchor=tk.W, padx=10)
         btns = ttk.Frame(win)
         btns.pack(fill=tk.X, padx=10, pady=14)
 
         def _save():
+            # v5：新字段先校验，填错弹框提示且不保存、不关窗口。
+            try:
+                timeout_mult = float(timeout_mult_var.get())
+                if not 0.5 <= timeout_mult <= 2.0:
+                    raise ValueError
+            except ValueError:
+                messagebox.showwarning("超时倍率不对",
+                                       "超时倍率应在 0.5–2.0 之间（如 1）。")
+                return
+            try:
+                scan_ports = bridge.parse_ftp_scan_ports(ports_var.get())
+            except ValueError as exc:
+                messagebox.showwarning("扫描端口不对", str(exc))
+                return
             for key, var in vars_.items():
                 setattr(s, key, var.get())
+            s.timeout_multiplier = timeout_mult
+            s.ftp_scan_ports = scan_ports
+            # v5 M10：WiFi 自动重连开关写核心 Settings，与 Qt 共用同一份设置。
+            s.wifi_reconnect_enabled = bool(wifi_reconnect_var.get())
+            self._tk_state.pop("wifi_auto_reconnect", None)
+            self._save_tk_state()
             for key, sp in spins.items():
                 try:
                     setattr(s, key, int(sp.get()))
@@ -1930,12 +2533,20 @@ class TkApp:
             s.theme_mode = {"跟随系统": "follow_system", "浅色": "light",
                             "深色": "dark"}.get(theme_var.get(), "light")
             s.track_devices_enabled = bool(track_var.get())
+            # v6 P2-16 / S2：更新检查开关写核心设置键（Qt 共用同一键），
+            # 空间拦截开关仍存在 Tk 专属状态。
+            self.settings.check_update_on_startup = bool(update_check_var.get())
+            self._tk_state["check_update_on_startup"] = bool(update_check_var.get())
+            self._tk_state["storage_intercept"] = bool(storage_block_var.get())
+            self._save_tk_state()
             self._save_settings()
             self._apply_saved_theme()
             self._sync_device_watcher()
+            self._sync_wifi_reconnect()
             self._check_adb_status()
             win.destroy()
             self.status_var.set("设置已保存。")
+        ttk.Button(btns, text="关于…", command=self._about_dialog).pack(side=tk.LEFT)
         ttk.Button(btns, text="保存", command=_save).pack(side=tk.RIGHT)
         ttk.Button(btns, text="取消", command=win.destroy).pack(side=tk.RIGHT, padx=6)
 
@@ -1992,9 +2603,40 @@ class TkApp:
         apks = pending.get("apks", [])
         if not adb_devs and not ftp_devs:
             return
+        # v6 S2：电量 <15% 的设备装前黄字提示（不拦，只提示；标红的是 <5%）。
+        low_batt = [d for d in list(adb_devs) + list(ftp_devs)
+                    if getattr(d, "battery_level", None) is not None
+                    and d.battery_level < 15]
+        if low_batt:
+            names = "、".join(f"{d.display_name}（{d.battery_level}%）"
+                              for d in low_batt)
+            self._log(f"⚠ 电量低提示：{names} 电量低于 15%，安装中可能关机，"
+                      "请先充电或换一台设备。")
+            self.status_var.set(f"⚠ 电量低：{names}，安装中可能关机。")
+        # v5 S1：装前同包签名冲突检查（只警告、不硬拦）：有警告时弹框，
+        # 用户确认后才跑，点“否”取消本次运行。
+        sig_warnings = bridge.check_signature_conflicts(apks)
+        if sig_warnings:
+            self._log("装前签名检查发现问题：" + "；".join(sig_warnings))
+            if not messagebox.askyesno(
+                    "签名可能冲突，仍要开始吗？",
+                    "装前检查发现以下问题：\n" +
+                    "\n".join(f"• {w}" for w in sig_warnings) +
+                    "\n\n点“是”仍继续安装（可能装到一半报签名失败），"
+                    "点“否”先去核对 APK 再开始。"):
+                self.status_var.set("已取消开始：签名可能冲突，请先核对 APK。")
+                self._log("开始安装已取消（签名冲突警告，用户选择不继续）。")
+                return
+            self._log("签名冲突警告已确认，用户选择继续安装。")
         if storage_problems:
             self._storage_warnings = dict(
                 getattr(self, "_storage_by_device", {}) or {})
+            # v6 S2：设置里选了“拦截”时，空间不足直接拦住，不弹确认。
+            if bool(self._tk_state.get("storage_intercept", False)):
+                self.status_var.set("已拦截开始：设备空间不足（设置里选了“空间不足时直接拦截”）。")
+                self._log("开始安装已拦截（存储预检：空间不足，设置要求拦截）。"
+                          + "；".join(storage_problems))
+                return
             if not messagebox.askyesno(
                     "空间可能不足，仍要开始吗？",
                     "存储预检发现以下问题：\n" +
@@ -2022,6 +2664,17 @@ class TkApp:
         self._task_started.clear()
         self.results.clear()
         self.result_order.clear()
+        # v6 M1：运行开始时把任务清单快照写盘（设备+APK+选项+已完成状态，
+        # 不含密码），每完成一个任务更新快照；跑完/全部完成时清除。
+        try:
+            all_devs = [d for ph in self._run_phases for d in ph["devices"]]
+            self._resume_snapshot = bridge.build_resume_snapshot(
+                all_devs, apks,
+                "mixed" if self._mixed_run else self._run_phases[0]["mode"].value)
+            bridge.save_resume_snapshot(self._resume_snapshot, self.store.path)
+        except Exception as exc:  # noqa: BLE001 - 快照写失败不拦安装
+            log.warning("写续跑快照失败：%s", exc)
+            self._resume_snapshot = None
         self._verify_pending = 0
         self._verify_counts = {"verified": 0, "mismatch": 0, "unverified": 0}
         self._rebuild_results()
@@ -2119,8 +2772,26 @@ class TkApp:
         self.status_var.set(text)
         self._log(text)
         self._append_history(elapsed)
+        # v6 M1：跑完后快照里还有未完成任务（取消/中断）就保留快照，
+        # 下次启动提示续跑；全部完成则清除快照。
+        if self._resume_snapshot is not None:
+            try:
+                pending = bridge.pending_count(self._resume_snapshot)
+            except Exception:  # noqa: BLE001
+                pending = 0
+            if pending <= 0:
+                bridge.clear_resume_snapshot(self.store.path)
+                self._resume_snapshot = None
+            else:
+                self._log(f"本次运行有 {pending} 个任务未完成，快照已保留，"
+                          "下次启动可续跑。")
         self._update_rerun_last_state()
         self._start_verify()
+        # v5 P1-11（G-11）：运行中收到过插拔事件，跑完补刷一次设备列表。
+        if self._pending_devices_refresh:
+            self._pending_devices_refresh = False
+            self._log("安装进行中收到过设备插拔事件，现补刷一次设备列表。")
+            self._refresh_devices()
 
     def _append_history(self, elapsed: float):
         """M5：每次运行结束自动记一条历史（v4 M3：走核心 HistoryStore，
@@ -2318,6 +2989,82 @@ class TkApp:
         except (OSError, ValueError) as exc:
             messagebox.showerror("导出失败", f"写文件失败：{exc}")
 
+    # -- v5 M9：失败日志一键打包 ------------------------------------------
+    def _failed_task_objects(self) -> list:
+        """本次运行的失败任务对象（FAILED + UNVERIFIED，与“仅看失败”
+        筛选同一口径，见 P2-22）。InstallStatus 是 str 枚举，枚举值与
+        同名字符串相等，故两种形态都命中。"""
+        return [t for t in self.runner.tasks
+                if getattr(t, "status", None) in (
+                    InstallStatus.FAILED, InstallStatus.UNVERIFIED)]
+
+    def _update_pack_failure_state(self) -> None:
+        """无失败任务时“打包失败日志”按钮置灰；有失败任务时可用。"""
+        btn = getattr(self, "pack_fail_btn", None)
+        if btn is None:
+            return
+        has_failed = any(r["status"] in (InstallStatus.FAILED,
+                                         InstallStatus.UNVERIFIED)
+                         for r in self.results.values())
+        btn.configure(state=tk.NORMAL if has_failed else tk.DISABLED)
+
+    def _pack_failure_log(self):
+        """结果页“打包失败日志”：调核心 build_failure_log_zip，失败任务
+        的 adb 原文 + 设备信息 + APK 信息 + 设置快照打成一个 zip。"""
+        failed = self._failed_task_objects()
+        if not failed:
+            self.status_var.set("暂无失败任务可打包。")
+            return
+        out_dir = self.app_root / "logs"
+        zip_path = bridge.build_failure_log_zip(
+            failed, list(self.devices) + list(self.ftp_devices),
+            self._settings_snapshot(), "\n".join(self._log_lines), out_dir)
+        if not zip_path:
+            messagebox.showinfo(
+                "核心未提供打包能力",
+                "当前核心没有提供失败日志打包（build_failure_log_zip），"
+                "请先更新核心层后再试。")
+            return
+        self.status_var.set(f"失败日志已打包：{zip_path}")
+        self._log(f"失败日志已打包：{zip_path}")
+        messagebox.showinfo("已打包失败日志", f"失败日志已打包到：\n{zip_path}")
+
+    def _pack_history_failure_log(self):
+        """历史页“打包失败日志”：对选中的那条历史记录里的失败任务打包。
+        历史任务是记录里的 dict 明细（核心记录形状），直接传给核心打包。"""
+        tree = getattr(self, "_history_tree", None)
+        if tree is None:
+            return
+        sel = tree.selection()
+        if not sel:
+            self.status_var.set("请先在历史里选一条记录。")
+            return
+        history = bridge.list_history(100, self.store.path)
+        idx = int(sel[0])
+        if idx >= len(history):
+            return
+        rec = history[idx]
+        failed = [t for t in (rec.get("tasks") or [])
+                  if isinstance(t, dict)
+                  and str(t.get("status", "")).upper() in (
+                      "FAILED", "UNVERIFIED")]
+        if not failed:
+            messagebox.showinfo("没有失败任务", "选中的这条历史里没有失败任务。")
+            return
+        out_dir = self.app_root / "logs"
+        zip_path = bridge.build_failure_log_zip(
+            failed, list(self.devices) + list(self.ftp_devices),
+            self._settings_snapshot(), "\n".join(self._log_lines), out_dir)
+        if not zip_path:
+            messagebox.showinfo(
+                "核心未提供打包能力",
+                "当前核心没有提供失败日志打包（build_failure_log_zip），"
+                "请先更新核心层后再试。")
+            return
+        self.status_var.set(f"失败日志已打包：{zip_path}")
+        self._log(f"历史失败日志已打包：{zip_path}")
+        messagebox.showinfo("已打包失败日志", f"失败日志已打包到：\n{zip_path}")
+
     def _rerun_single(self, task_id: str):
         """M6 第二步：卸载成功后，只重装这一行（不清空已有结果）。"""
         task = self.runner.find_task(task_id)
@@ -2443,6 +3190,260 @@ class TkApp:
         self.preset_var.set("")
         self.status_var.set(f"已删除预设“{name}”。")
 
+    # -- v6 M6：统计仪表盘（只读弹窗）---------------------------------------
+    def _dashboard_dialog(self):
+        """只读弹窗展示 compute_stats 的数字；空历史显示“暂无数据”。"""
+        if self._dashboard_win is not None and self._dashboard_win.winfo_exists():
+            self._dashboard_win.lift()
+            return
+        win = tk.Toplevel(self.root)
+        self._dashboard_win = win
+        win.title("统计仪表盘")
+        win.geometry("560x420")
+        win.transient(self.root)
+        try:
+            runs = bridge.list_history(10000, self.store.path)
+            stats = bridge.compute_dashboard_stats(runs, self.store.path)
+        except Exception as exc:  # noqa: BLE001
+            stats = None
+            err = str(exc)
+        text = tk.Text(win, wrap=tk.WORD)
+        if stats is None:
+            text.insert("1.0", f"仪表盘读取失败：{err}")
+        elif not stats.get("total_installs"):
+            text.insert("1.0", "暂无数据\n\n还没有安装历史记录，跑一批安装后这里会显示"
+                               "累计次数、成功率与常用排行。")
+        else:
+            # 成功率：核心 compute_stats 返回 0–1 的小数，本地回退返回
+            # 0–100 的百分数——这里统一成百分数显示。
+            rate = stats["success_rate"]
+            pct = rate * 100.0 if rate <= 1.0 else rate
+            lines = [f"累计安装次数：{stats['total_installs']}",
+                     f"成功率：{pct:.1f}%",
+                     "",
+                     "常用 APK 排行："]
+            for i, item in enumerate(stats.get("top_apks") or [], 1):
+                name = item.get("name") or item.get("package") or ""
+                lines.append(f"  {i}. {name}（{item['count']} 次）")
+            lines.append("")
+            lines.append("常用设备排行：")
+            for i, item in enumerate(stats.get("top_devices") or [], 1):
+                name = item.get("name") or item.get("device") or ""
+                lines.append(f"  {i}. {name}（{item['count']} 次）")
+            lines.append("")
+            lines.append("近 30 天（日期：成功/总数）：")
+            for day in (stats.get("daily_30d") or []):
+                if day["total"]:
+                    lines.append(f"  {day['date']}：{day['success']}/{day['total']}")
+            text.insert("1.0", "\n".join(lines))
+        text.configure(state=tk.DISABLED)
+        text.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        ttk.Button(win, text="关闭", command=win.destroy).pack(pady=(0, 10))
+
+    # -- v6 M5：APK 组（最小可用）---------------------------------------------
+    def _apk_groups_dialog(self):
+        """组列表查看 + 一键加一组 + 从已选 APK 新建组 + 删除/改名。
+        组内 APK 文件挪走了在组详情里标“找不到”，加组时标红进列表。"""
+        if self._apk_groups_win is not None and self._apk_groups_win.winfo_exists():
+            self._apk_groups_win.lift()
+            return
+        win = tk.Toplevel(self.root)
+        self._apk_groups_win = win
+        win.title("APK 组")
+        win.geometry("620x420")
+        win.transient(self.root)
+        left = ttk.Frame(win)
+        left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=10, pady=10)
+        ttk.Label(left, text="分组").pack(anchor=tk.W)
+        group_list = tk.Listbox(left, height=12)
+        group_list.pack(fill=tk.BOTH, expand=True)
+        right = ttk.Frame(win)
+        right.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True, padx=10, pady=10)
+        ttk.Label(right, text="组内 APK（找不到的标“找不到”）").pack(anchor=tk.W)
+        detail = tk.Text(right, wrap=tk.WORD, height=12)
+        detail.pack(fill=tk.BOTH, expand=True)
+
+        def _refresh():
+            group_list.delete(0, tk.END)
+            for g in bridge.list_apk_groups(self.store.path):
+                group_list.insert(tk.END, g["name"])
+            detail.configure(state=tk.NORMAL)
+            detail.delete("1.0", tk.END)
+            detail.configure(state=tk.DISABLED)
+
+        def _show_detail(_event=None):
+            sel = group_list.curselection()
+            if not sel:
+                return
+            name = group_list.get(sel[0])
+            groups = {g["name"]: g for g in bridge.list_apk_groups(self.store.path)}
+            group = groups.get(name)
+            if group is None:
+                return
+            rows = bridge.resolve_apk_group_files(group)
+            detail.configure(state=tk.NORMAL)
+            detail.delete("1.0", tk.END)
+            if not rows:
+                detail.insert("1.0", "（组里没有 APK）")
+            else:
+                detail.insert("1.0", "\n".join(
+                    f"{'✓' if r['found'] else '✗ 找不到'} "
+                    f"{r['package'] or Path(r['path']).name}\n  {r['path']}"
+                    for r in rows))
+            detail.configure(state=tk.DISABLED)
+
+        group_list.bind("<<ListboxSelect>>", _show_detail)
+        btns = ttk.Frame(win)
+        btns.pack(fill=tk.X, padx=10, pady=(0, 10))
+
+        def _add_group():
+            sel = group_list.curselection()
+            if not sel:
+                self.status_var.set("请先在 APK 组里选一个分组。")
+                return
+            name = group_list.get(sel[0])
+            groups = {g["name"]: g for g in bridge.list_apk_groups(self.store.path)}
+            group = groups.get(name)
+            if group is None:
+                return
+            added, missing = self._apply_apk_group(group)
+            self.status_var.set(
+                f"已从组“{name}”加入 {added} 个 APK"
+                + (f"，{missing} 个文件找不到（已标红）" if missing else "。"))
+
+        def _new_group():
+            sel_apks = [a for a in self.apks if a.is_selected]
+            if not sel_apks:
+                messagebox.showinfo("新建 APK 组", "请先在 APK 列表里勾选要进组的 APK。")
+                return
+            name = simpledialog.askstring("新建 APK 组", "给这组起个名字（如“门店标配 6 件套”）：",
+                                          parent=win)
+            if not name or not name.strip():
+                return
+            try:
+                bridge.create_apk_group(
+                    name.strip(),
+                    [{"path": a.path, "package": a.package_name or ""}
+                     for a in sel_apks], self.store.path)
+            except ValueError as exc:
+                messagebox.showwarning("新建 APK 组失败", str(exc))
+                return
+            _refresh()
+            self.status_var.set(f"已新建 APK 组“{name.strip()}”（{len(sel_apks)} 个 APK）。")
+
+        def _delete_group():
+            sel = group_list.curselection()
+            if not sel:
+                return
+            name = group_list.get(sel[0])
+            if not messagebox.askyesno("删除 APK 组", f"确定删除分组“{name}”吗？只删分组，不删 APK 文件。"):
+                return
+            bridge.delete_apk_group(name, self.store.path)
+            _refresh()
+
+        ttk.Button(btns, text="一键加一组", command=_add_group).pack(side=tk.LEFT)
+        ttk.Button(btns, text="从已选 APK 新建组", command=_new_group).pack(side=tk.LEFT, padx=4)
+        ttk.Button(btns, text="删除组", command=_delete_group).pack(side=tk.LEFT)
+        ttk.Button(btns, text="关闭", command=win.destroy).pack(side=tk.RIGHT)
+        _refresh()
+
+    def _apply_apk_group(self, group: dict) -> tuple[int, int]:
+        """把一组 APK 加进列表。返回 (加入数, 找不到数)；找不到的文件
+        以“文件已挪走”占位行进列表并标红，不静默跳过。"""
+        rows = bridge.resolve_apk_group_files(group)
+        added = 0
+        missing = 0
+        for r in rows:
+            if r["found"]:
+                before = len(self.apks)
+                self._enqueue_apks([r["path"]])
+                if len(self.apks) > before:
+                    added += 1
+            else:
+                missing += 1
+                if not any(a.path == r["path"] for a in self.apks):
+                    self.apks.append(ApkInfo(
+                        path=r["path"], file_name=Path(r["path"]).name,
+                        file_size=0, package_name=r["package"] or "",
+                        parse_status=ParseStatus.FAILED,
+                        parse_error="文件已挪走/找不到"))
+        self._rebuild_apks()
+        return added, missing
+
+    # -- v6 新 P1-2：预设/历史导出导入（调核心 bundle.py）---------------------
+    def _export_bundle(self):
+        """导出预设+历史到一个 json 文件（不含密码）。"""
+        path = filedialog.asksaveasfilename(
+            title="导出预设/历史", defaultextension=".json",
+            filetypes=[("JSON 文件", "*.json"), ("全部文件", "*.*")],
+            initialfile="adb-installer-bundle.json")
+        if not path:
+            return
+        try:
+            out = bridge.export_bundle_file(path, self.store.path,
+                                            settings=self.settings)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("导出失败", f"导出预设/历史失败：{exc}")
+            return
+        n_presets = len(bridge.list_preset_names(self.store.path))
+        messagebox.showinfo("导出完成",
+                            f"已导出 {n_presets} 个预设与历史记录到：\n{out}\n（不含密码）")
+        self.status_var.set(f"已导出预设/历史到 {out}。")
+
+    def _import_bundle(self):
+        """导入预设/历史：导入前用 preview_bundle 预览，将覆盖的同名预设
+        逐个列出请用户确认；全坏文件明确报错，不静默导入 0 条。"""
+        path = filedialog.askopenfilename(
+            title="导入预设/历史",
+            filetypes=[("JSON 文件", "*.json"), ("全部文件", "*.*")])
+        if not path:
+            return
+        try:
+            preview = bridge.preview_bundle_file(path)
+        except ValueError as exc:
+            messagebox.showerror("导入文件损坏", str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("导入失败", f"导入失败：{exc}")
+            return
+        errors = preview.get("errors") or []
+        preset_names = preview.get("presets") or []
+        history_runs = preview.get("history_runs") or 0
+        if not preset_names and not history_runs:
+            messagebox.showerror(
+                "导入文件损坏",
+                "这个文件里没有可导入的预设与历史记录，无法导入。"
+                + (f"\n问题：{'；'.join(errors)}" if errors else ""))
+            return
+        existing = set(bridge.list_preset_names(self.store.path))
+        overwrite = [n for n in preset_names if n in existing]
+        detail = (f"文件里有 {len(preset_names)} 个预设、{history_runs} 条历史记录。\n")
+        if overwrite:
+            detail += ("将覆盖同名预设（同名不同内容会被新文件里的覆盖）：\n"
+                       + "\n".join(f"• {n}" for n in overwrite) + "\n")
+        if errors:
+            detail += "文件里有损坏的条目（导入时会跳过）：\n" + "\n".join(errors[:5]) + "\n"
+        detail += "\n确认导入吗？"
+        if not messagebox.askyesno("确认导入预设/历史", detail):
+            return
+        try:
+            result = bridge.import_bundle_file(path, self.store.path)
+        except ValueError as exc:
+            messagebox.showerror("导入文件损坏", str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("导入失败", f"导入失败：{exc}")
+            return
+        self.preset_cb.configure(values=self._preset_names())
+        msg = (f"导入完成：预设 {result.get('presets_imported', 0)} 个、"
+               f"跳过 {result.get('presets_skipped', 0)} 个、"
+               f"历史 {result.get('history_imported', 0)} 条。")
+        if result.get("errors"):
+            msg += "\n跳过的损坏条目：\n" + "\n".join(result["errors"][:5])
+        messagebox.showinfo("导入完成", msg)
+        self.status_var.set(msg.split("\n")[0])
+        self._update_rerun_last_state()
+
     def _history_dialog(self):
         if self._history_win is not None and self._history_win.winfo_exists():
             self._history_win.lift()
@@ -2450,18 +3451,60 @@ class TkApp:
         win = tk.Toplevel(self.root)
         self._history_win = win
         win.title("安装历史（保留 90 天）")
-        win.geometry("760x420")
+        win.geometry("860x460")
         win.transient(self.root)
-        tree = ttk.Treeview(win, columns=("time", "mode", "counts", "devices", "apks"),
+        # v6 S8：历史备注可搜索（按备注/设备/APK 过滤）。
+        search_row = ttk.Frame(win)
+        search_row.pack(fill=tk.X, padx=10, pady=(10, 0))
+        ttk.Label(search_row, text="搜索备注/设备/APK").pack(side=tk.LEFT)
+        self._history_search_var = tk.StringVar(value="")
+        search_entry = ttk.Entry(search_row, textvariable=self._history_search_var,
+                                 width=30)
+        search_entry.pack(side=tk.LEFT, padx=4)
+
+        def _on_history_search(*_a):
+            tree = getattr(self, "_history_tree", None)
+            if tree is not None:
+                self._refresh_history_tree(tree, self._history_search_var.get())
+
+        self._history_search_var.trace_add("write", _on_history_search)
+        tree = ttk.Treeview(win, columns=("time", "mode", "counts", "devices", "apks",
+                                          "note"),
                             show="headings", selectmode="browse")
-        for cid, title, width in (("time", "时间", 140), ("mode", "模式", 70),
-                                  ("counts", "结果", 170), ("devices", "设备", 170),
-                                  ("apks", "APK", 200)):
+        for cid, title, width in (("time", "时间", 130), ("mode", "模式", 60),
+                                  ("counts", "结果", 150), ("devices", "设备", 140),
+                                  ("apks", "APK", 160), ("note", "备注", 160)):
             tree.heading(cid, text=title)
-            tree.column(cid, width=width, stretch=(cid in ("devices", "apks")))
+            tree.column(cid, width=width,
+                        stretch=(cid in ("devices", "apks", "note")))
         tree.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
         self._refresh_history_tree(tree)
         self._history_tree = tree
+        # v6 S8：备注可写可看（选中一条后在这里改备注，点“保存备注”写回）。
+        note_row = ttk.Frame(win)
+        note_row.pack(fill=tk.X, padx=10, pady=(0, 6))
+        ttk.Label(note_row, text="备注").pack(side=tk.LEFT)
+        self._history_note_var = tk.StringVar(value="")
+        ttk.Entry(note_row, textvariable=self._history_note_var).pack(
+            side=tk.LEFT, fill=tk.X, expand=True, padx=4)
+        ttk.Button(note_row, text="保存备注",
+                   command=self._save_history_note).pack(side=tk.LEFT)
+
+        def _on_history_select(_event=None):
+            self._update_history_pack_state()
+            sel = tree.selection()
+            if not sel:
+                return
+            try:
+                history = bridge.list_history(100, self.store.path)
+                idx = int(sel[0])
+                if idx < len(history):
+                    self._history_note_var.set(
+                        str(history[idx].get("note") or ""))
+            except Exception:  # noqa: BLE001
+                pass
+
+        tree.bind("<<TreeviewSelect>>", _on_history_select)
         row = ttk.Frame(win)
         row.pack(fill=tk.X, padx=10, pady=(0, 10))
         ttk.Button(row, text="重跑这批",
@@ -2470,25 +3513,91 @@ class TkApp:
         ttk.Button(row, text="删除选中",
                    command=lambda: self._delete_history_selected(tree)).pack(
                        side=tk.LEFT, padx=6)
+        # v5 M9：历史页“打包失败日志”（对选中的那条历史里的失败任务打包）。
+        self._history_pack_btn = ttk.Button(
+            row, text="打包失败日志",
+            command=self._pack_history_failure_log)
+        self._history_pack_btn.pack(side=tk.LEFT, padx=6)
+        # v6 新 P1-2：历史页也有导出/导入入口（与预设栏同一套核心 bundle）。
+        ttk.Button(row, text="导出预设…",
+                   command=self._export_bundle).pack(side=tk.LEFT, padx=6)
+        ttk.Button(row, text="导入预设…",
+                   command=self._import_bundle).pack(side=tk.LEFT)
+        self._update_history_pack_state()
         ttk.Button(row, text="关闭", command=win.destroy).pack(side=tk.RIGHT)
         ttk.Label(win, text="重跑：按设备 id 与 APK 包名+版本码匹配当前列表，"
                             "找不到的会列出来，不静默跳过。",
-                  wraplength=720, justify=tk.LEFT).pack(anchor=tk.W, padx=10,
+                  wraplength=820, justify=tk.LEFT).pack(anchor=tk.W, padx=10,
                                                        pady=(0, 8))
 
-    def _refresh_history_tree(self, tree) -> None:
-        """按核心 history.json 重填历史树（删除后刷新用）。"""
+    def _update_history_pack_state(self) -> None:
+        """v5 M9：历史页“打包失败日志”按钮状态——选中记录里有失败任务
+        才可用，无选中或无失败任务时置灰。"""
+        btn = getattr(self, "_history_pack_btn", None)
+        tree = getattr(self, "_history_tree", None)
+        if btn is None or tree is None:
+            return
+        sel = tree.selection()
+        has_failed = False
+        if sel:
+            try:
+                history = bridge.list_history(100, self.store.path)
+                idx = int(sel[0])
+                if idx < len(history):
+                    rec = history[idx]
+                    has_failed = any(
+                        isinstance(t, dict)
+                        and str(t.get("status", "")).upper() in (
+                            "FAILED", "UNVERIFIED")
+                        for t in (rec.get("tasks") or []))
+            except Exception:  # noqa: BLE001 - 历史读失败时按无失败处理
+                has_failed = False
+        btn.configure(state=tk.NORMAL if has_failed else tk.DISABLED)
+
+    def _refresh_history_tree(self, tree, query: str = "") -> None:
+        """按核心 history.json 重填历史树（删除后刷新用）。
+        v6 S8：query 按备注/设备/APK 过滤；iid 始终是原记录下标，
+        选中后的删除/重跑/备注保存按原下标定位，不受过滤影响。"""
         tree.delete(*tree.get_children())
         history = bridge.list_history(100, self.store.path)
+        q = (query or "").strip().lower()
         for i, h in enumerate(history):
             devs, apks = _history_display_names(h)
+            note = str(h.get("note") or "")
+            if q and q not in " ".join(
+                    [note] + devs + apks + [str(h.get("mode") or "")]).lower():
+                continue
             tree.insert("", tk.END, iid=str(i), values=(
                 time.strftime("%Y-%m-%d %H:%M", time.localtime(h.get("ended_at", 0))),
                 str(h.get("mode", "")).upper(),
                 f"{h.get('success', 0)} 成功 · {h.get('pushed', 0)} 已送达 · "
                 f"{h.get('failed', 0)} 失败 · {h.get('skipped', 0)} 跳过",
                 "、".join(devs[:3]),
-                "、".join(apks[:3])))
+                "、".join(apks[:3]),
+                note))
+
+    def _save_history_note(self) -> None:
+        """v6 S8：把备注框里的内容写回选中的那条历史记录。"""
+        tree = getattr(self, "_history_tree", None)
+        if tree is None:
+            return
+        sel = tree.selection()
+        if not sel:
+            self.status_var.set("请先在历史里选一条记录，再写备注。")
+            return
+        history = bridge.list_history(100, self.store.path)
+        idx = int(sel[0])
+        if idx >= len(history):
+            return
+        rec = history[idx]
+        note = self._history_note_var.get()
+        if bridge.update_history_note(rec, note, self.store.path):
+            self._refresh_history_tree(tree, self._history_search_var.get()
+                                       if hasattr(self, "_history_search_var")
+                                       else "")
+            self.status_var.set("备注已保存。")
+        else:
+            self.status_var.set("备注保存失败：该条记录找不到了。")
 
     def _delete_history_selected(self, tree) -> None:
         """S4：删选中那一条历史（走核心 delete_history_entry，与 Qt 同接口；
@@ -2656,14 +3765,29 @@ class TkApp:
         if self._summary_mode:
             self._rebuild_results_summary(tree)
             self._update_empty_states()
+            self._update_pack_failure_state()
             return
         filt = self.filter_var.get()
         # S7：结果表搜索词（设备/APK/包名/状态）。
         search = self.result_search_var.get() \
             if hasattr(self, "result_search_var") else ""
+        # v6 S7：按设备筛选的下拉选项随结果里的设备刷新。
+        dev_filter = self.result_device_var.get() \
+            if hasattr(self, "result_device_var") else "全部"
+        names = sorted({r["device"] for r in self.results.values()})
+        if names != self._result_device_names:
+            self._result_device_names = names
+            cb = getattr(self, "result_device_cb", None)
+            if cb is not None:
+                cb.configure(values=["全部"] + names)
+                if dev_filter not in (["全部"] + names):
+                    self.result_device_var.set("全部")
+                    dev_filter = "全部"
         idx = 0
         for tid in self.result_order:
             r = self.results[tid]
+            if dev_filter != "全部" and r["device"] != dev_filter:
+                continue
             # P1-6 对照：UNVERIFIED 不再隐身——“仅看失败”包含 FAILED +
             # UNVERIFIED，另有“仅看未校验”单列。
             if filt == "仅看失败" and r["status"] not in (
@@ -2709,6 +3833,7 @@ class TkApp:
                 prog, msg), tags=tag)
             idx += 1
         self._update_empty_states()
+        self._update_pack_failure_state()
 
     def _rebuild_results_summary(self, tree):
         """M8 按设备汇总视图：每台设备一行，列出成功/已送达/失败/跳过数，
@@ -2911,9 +4036,37 @@ class TkApp:
             if event.get("path"):
                 self._adb_path = event["path"]
         elif kind == "devices_changed":
-            # v4 M9：插拔导致设备集合变化 → 刷新列表（安装进行中不刷新）。
-            if not self._closing and not self.running:
+            # v4 M9：插拔导致设备集合变化 → 刷新列表。
+            # v5 P1-11（G-11）：安装进行中收到插拔事件不要丢掉，记 pending，
+            # 跑完后补刷一次（见 _finish_run）。
+            if self._closing:
+                pass
+            elif self.running:
+                self._pending_devices_refresh = True
+                self._log("安装进行中收到设备插拔事件，跑完后补刷一次设备列表。")
+            else:
                 self._refresh_devices()
+        elif kind == "device_extras":
+            # v5 M3：电量/剩余空间查回来了，重绘设备列表即可。
+            self._rebuild_devices()
+        elif kind == "wifi_reconnected":
+            # v5 M10：WiFi 设备自动重连成功，恢复在线并提示。
+            dev = event.get("device")
+            if dev is not None:
+                for d in self.devices:
+                    if d.id == dev.id:
+                        d.status = DeviceStatus.ONLINE
+                        d.is_online = True
+                        break
+                self._rebuild_devices()
+                self.status_var.set(f"WiFi 设备 {dev.display_name} 已自动重连，恢复在线。")
+                self._log(f"WiFi 设备 {dev.display_name} 掉线后自动重连成功，恢复在线。")
+        elif kind == "wifi_reconnect_gave_up":
+            # v5 M10：5 次重连失败，停手并提示（不无限重试）。
+            dev = event.get("device")
+            name = dev.display_name if dev is not None else "WiFi 设备"
+            self.status_var.set(f"{name} 自动重连 5 次失败，已停止重连（连接不稳定）。")
+            self._log(f"{name} 自动重连 5 次失败，已停止重连，请检查设备与网络后手动重连。")
         elif kind == "devices":
             self._refreshing = False
             devices = event.get("devices", [])
@@ -2923,9 +4076,28 @@ class TkApp:
                     d.remark = remarks[d.id]
             # v4 M4：刷新后按 settings.json 的映射回填分组（与备注名同理）。
             group_core.apply_groups_to_devices(self.settings, devices)
+            # v5 M10：按本次刷新前后的状态变化，通知重连管理器（WiFi 设备
+            # 由在线变离线 → 追踪重连；由离线变在线 → 停手）。
+            prev = self._prev_device_status
+            for d in devices:
+                if d.connection_type != ConnectionType.WIFI:
+                    continue
+                old = prev.get(d.id)
+                if old == DeviceStatus.ONLINE and d.status == DeviceStatus.OFFLINE:
+                    self._notify_wifi_offline(d)
+                    # v6 S4：记一次掉线（供详情页“最近上下线”与“连接不稳定”标记）。
+                    self._note_device_event(d.id, "offline")
+                elif old == DeviceStatus.OFFLINE and d.status == DeviceStatus.ONLINE:
+                    self._notify_wifi_online(d)
+                    self._note_device_event(d.id, "online")
+                elif old is None and d.status == DeviceStatus.ONLINE:
+                    self._note_device_event(d.id, "online")
+            self._prev_device_status = {d.id: d.status for d in devices}
             self.devices = devices
             self._refresh_group_filter()
             self._rebuild_devices()
+            # v5 M3：刷新设备时顺带查电量/剩余空间（后台线程，查不到放行）。
+            self._fetch_device_extras()
             online = sum(1 for d in devices if d.is_online)
             unauth = sum(1 for d in devices if d.status == DeviceStatus.UNAUTHORIZED)
             extra = f"，{unauth} 台未授权（请在手机上点“允许 USB 调试”）" if unauth else ""
@@ -2950,6 +4122,9 @@ class TkApp:
                 self._wifi_msg_var.set(event.get("detail", "连接失败"))
         elif kind == "wifi_disconnected":
             gone = set(event.get("ids", []))
+            # v5 M10：手动断开的不追——重连管理器收到后不再自动重连这些设备。
+            self._notify_wifi_manual_disconnect(
+                [d for d in self.devices if d.id in gone])
             self.devices = [d for d in self.devices if d.id not in gone]
             self.settings.saved_wifi_devices = [
                 x for x in self.settings.saved_wifi_devices if x not in gone]
@@ -3008,18 +4183,64 @@ class TkApp:
                             matched = f"↔ 与 ADB 设备“{d.display_name}”是同一台"
                             break
                 ident = matched or "未识别设备"
-                if not self.scan_tree.exists(key):
-                    self.scan_tree.insert("", tk.END, iid=key, values=(
+                # v6 S5：已知设备（之前扫到过 / 已在端点表里）置顶标“上次扫到”。
+                known_hosts = {ep.host for ep in self.ftp_endpoints.values()}
+                known_hosts |= set(self._known_device_ips.values())
+                known = result.host in known_hosts
+                if known and "上次扫到" not in ident:
+                    ident = f"上次扫到 · {ident}"
+                # v6 S5：设备换了 IP 时按关联设备认出来并提示。
+                if result.matched_device_id:
+                    old_ip = self._known_device_ips.get(result.matched_device_id)
+                    if old_ip and old_ip != result.host:
+                        name = (dev.display_name if dev is not None
+                                else result.matched_device_id)
+                        self._log(f"设备 {name} 的 IP 从 {old_ip} 变成了 {result.host}。")
+                        self.status_var.set(
+                            f"设备 {name} 的 IP 从 {old_ip} 变成了 {result.host}。")
+                    self._known_device_ips[result.matched_device_id] = result.host
+                    self._tk_state["known_device_ips"] = dict(self._known_device_ips)
+                    self._save_tk_state()
+                # v6 M7：指纹一致的双 IP 合并成一行（指纹不一致不合并）。
+                merge_key = bridge.scan_merge_key(result)
+                if merge_key is not None and merge_key in self._scan_merged:
+                    group = self._scan_merged[merge_key]
+                    if key not in [r.key for r in group["results"]]:
+                        group["results"].append(result)
+                    self._scan_group_keys.setdefault(group["iid"], [])
+                    if key not in self._scan_group_keys[group["iid"]]:
+                        self._scan_group_keys[group["iid"]].append(key)
+                    hosts = " / ".join(r.host for r in group["results"])
+                    ports_s = "/".join(str(r.port) for r in group["results"])
+                    self.scan_tree.item(group["iid"], values=(
+                        hosts, ports_s, ident,
+                        time.strftime("%H:%M:%S",
+                                      time.localtime(result.last_seen_at))))
+                    return
+                iid = key
+                if merge_key is not None:
+                    self._scan_merged[merge_key] = {"iid": iid, "results": [result]}
+                self._scan_group_keys[iid] = [key]
+                if not self.scan_tree.exists(iid):
+                    self.scan_tree.insert("", tk.END, iid=iid, values=(
                         result.host, result.port, ident,
                         time.strftime("%H:%M:%S",
                                       time.localtime(result.last_seen_at))))
+                    if known:
+                        try:
+                            self.scan_tree.move(iid, "", 0)
+                        except tk.TclError:
+                            pass
             else:
                 self._append_log(f"扫描发现（核心返回形态未识别）：{result!r}")
         elif kind == "scan_progress":
             elapsed = event.get("elapsed", 0)
+            ports = getattr(self, "_scan_ports", None) or (2121, 21)
+            ports_text = ", ".join(str(p) for p in ports)
+            hint = ("（端口较多，耗时可能较长）" if len(ports) > 5 else "")
             self.scan_status_var.set(
-                f"已扫 {event.get('scanned', 0)}/{event.get('total', 0)} · "
-                f"已发现 {event.get('found', 0)} 台 · 用时 {elapsed:.0f} 秒")
+                f"正在扫端口：{ports_text} · 已扫 {event.get('scanned', 0)}/{event.get('total', 0)} · "
+                f"已发现 {event.get('found', 0)} 台 · 用时 {elapsed:.0f} 秒{hint}")
         elif kind == "scan_done":
             self.scanning = False
             self.scan_btn.configure(state=tk.NORMAL)
@@ -3208,6 +4429,18 @@ class TkApp:
             started = self._task_started.get(task_id)
             if started:
                 row["duration"] = time.monotonic() - started
+            # v6 M1：任务终态时把快照里对应任务标 done 并写盘。
+            if self._resume_snapshot is not None:
+                task = self.runner.find_task(task_id)
+                if task is not None and task.device is not None \
+                        and task.apk is not None:
+                    try:
+                        bridge.mark_resume_task_done(
+                            self._resume_snapshot, task.device.id, task.apk.path)
+                        bridge.save_resume_snapshot(self._resume_snapshot,
+                                                    self.store.path)
+                    except Exception as exc:  # noqa: BLE001
+                        log.debug("更新续跑快照失败：%s", exc)
         total = event.get("total") or 0
         completed = event.get("completed") or 0
         if total:
@@ -3242,6 +4475,13 @@ class TkApp:
             except Exception:
                 pass
             self._device_watcher = None
+        # v5 M10：停 WiFi 自动重连（后台重试线程）。
+        if self._wifi_reconnect is not None:
+            try:
+                self._wifi_reconnect.stop()
+            except Exception:
+                pass
+            self._wifi_reconnect = None
         if self.running:
             if not messagebox.askyesno("正在运行",
                                        "安装 / 推送正在进行，确定要退出吗？"
@@ -3261,7 +4501,18 @@ class TkApp:
             if time.monotonic() < self._close_deadline:
                 self.root.after(200, self._wait_for_engine_and_close)
                 return
+            # v5 M8（P2-2）：15 秒超时后明确弹框提示，不再只记一条日志；
+            # 用户点掉提示后仍强制关闭（进程可能残留，提示里明说）。
             log.warning("等待引擎线程结束超时（15 秒），仍强制关闭")
+            try:
+                messagebox.showwarning(
+                    "引擎未停",
+                    "引擎未停，进程可能残留，请检查任务管理器。\n\n"
+                    "安装 / 推送引擎在 15 秒内没有停下来，窗口将强制关闭，"
+                    "但后台可能还有 adb / 传输进程在跑；请在任务管理器里"
+                    "确认并手动结束残留进程。")
+            except tk.TclError:
+                pass
         for after_id in list(self._after_ids):
             try:
                 self.root.after_cancel(after_id)

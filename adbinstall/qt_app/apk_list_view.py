@@ -13,8 +13,8 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QCheckBox, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
-    QLineEdit, QPushButton, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QListWidget,
+    QListWidgetItem, QLineEdit, QPushButton, QVBoxLayout, QWidget,
 )
 
 from . import core_adapter as core
@@ -107,8 +107,14 @@ class _ApkRow(QWidget):
             note_lbl.setStyleSheet("color: #E8590C; font-size: 12px;")
             text.addWidget(note_lbl)
         elif info is not None and info.is_split:
-            # M8：分包提示行（不拦安装，装时缺 bundletool 会在结果里明说）
-            note_lbl = QLabel("分包文件，需 bundletool 才能安装")
+            # M8/P2-7：分包提示行（不拦安装，装时缺 bundletool 会在结果里明说）；
+            # 下载链接做成可点的。
+            note_lbl = QLabel(
+                "分包文件，需 bundletool 才能安装（"
+                "<a href=\"https://github.com/google/bundletool/releases\">"
+                "下载 bundletool</a>）")
+            note_lbl.setTextFormat(Qt.RichText)
+            note_lbl.setOpenExternalLinks(True)
             note_lbl.setStyleSheet("color: #E8590C; font-size: 12px;")
             text.addWidget(note_lbl)
         elif info is not None and info.parse_status == "FAILED":
@@ -144,6 +150,10 @@ class ApkListPanel(QFrame):
     undo_available = Signal(str, object)  # (message, undo_callable_payload)
     skip_up_to_date_requested = Signal(str, object)  # M4：(包名, 版本码)
     clear_skips_requested = Signal()  # M4：清除“跳过已是最新”的记录
+    # M5：APK 组——“添加一组”发组名（主窗口接线后调 v6_compat.resolve 后加进来），
+    # “管理组…”打开组管理弹窗。
+    add_group_requested = Signal(str)
+    manage_groups_requested = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -207,6 +217,26 @@ class ApkListPanel(QFrame):
         toolbar.addStretch()
         root.addLayout(toolbar)
 
+        # M5：APK 组操作行（APK 列表旁：一键加一组、组增删改进管理弹窗）。
+        group_row = QHBoxLayout()
+        group_row.addWidget(QLabel("组"))
+        self.group_combo = QComboBox()
+        self.group_combo.setMinimumWidth(150)
+        self.group_combo.setToolTip("选一个 APK 组，一键把整组加进列表")
+        group_row.addWidget(self.group_combo, 1)
+        self.add_group_btn = QPushButton("添加一组")
+        self.add_group_btn.setObjectName("smallButton")
+        self.add_group_btn.setToolTip("把选中的组整组加进 APK 列表")
+        self.add_group_btn.clicked.connect(self._on_add_group_clicked)
+        group_row.addWidget(self.add_group_btn)
+        self.manage_groups_btn = QPushButton("管理组…")
+        self.manage_groups_btn.setObjectName("smallButton")
+        self.manage_groups_btn.setToolTip("新建 / 改名 / 删除组，给组里加 APK、从组里移除 APK")
+        self.manage_groups_btn.clicked.connect(self.manage_groups_requested.emit)
+        group_row.addWidget(self.manage_groups_btn)
+        root.addLayout(group_row)
+        self.refresh_group_combo()
+
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("搜索 APK…（Ctrl+F）")
         self.search_edit.textChanged.connect(self._rebuild)
@@ -229,6 +259,50 @@ class ApkListPanel(QFrame):
         root.addWidget(self.status_lbl)
 
     # -- 对外接口 ------------------------------------------------------------
+    def refresh_group_combo(self) -> None:
+        """M5：刷新组下拉（管理弹窗改完组后主窗口调一次）。"""
+        try:
+            from . import v6_compat as _v6
+            names = _v6.list_apk_groups()
+        except Exception:
+            names = []
+        cur = self.group_combo.currentText()
+        self.group_combo.blockSignals(True)
+        self.group_combo.clear()
+        for n in names:
+            self.group_combo.addItem(n)
+        self.group_combo.blockSignals(False)
+        if cur in names:
+            self.group_combo.setCurrentText(cur)
+        self.add_group_btn.setEnabled(bool(names))
+
+    def _on_add_group_clicked(self) -> None:
+        name = self.group_combo.currentText().strip()
+        if name:
+            self.add_group_requested.emit(name)
+
+    def add_group_paths(self, group: str) -> tuple[int, list[str]]:
+        """M5：一键加一组。返回 (新增数, 找不着的文件列表)——组内 APK 文件
+        挪走后标红不静默跳过：找不着的进列表标红行（见 _rebuild），
+        同时返回给调用方写状态栏。"""
+        from . import v6_compat as _v6
+        search_dirs = [str(Path(p).parent) for p in self._order
+                       if Path(p).exists()]
+        resolved = _v6.resolve_group_files(group, search_dirs)
+        found = [r["path"] for r in resolved if r.get("found")]
+        missing = [r["path"] for r in resolved if not r.get("found")]
+        added, _, _ = self.add_paths(found)
+        for p in missing:
+            # 挪走的文件也进列表（标红行），不静默跳过；开始前预检会拦住。
+            norm = str(Path(p).resolve()) if Path(p).exists() else p
+            if norm not in self.items:
+                self.items[norm] = {"info": None, "checked": False}
+                self._order.append(norm)
+        if missing:
+            self._rebuild()
+            self._update_count()
+        return added, missing
+
     def add_paths(self, paths: list[str]) -> tuple[int, int, int]:
         """返回 (新增, 已在列表中, 忽略的非 APK)。解析在后台逐个做。"""
         added, dup, ignored = 0, 0, 0
@@ -394,11 +468,12 @@ class ApkListPanel(QFrame):
             widget.checkbox.setChecked(not widget.checkbox.isChecked())
 
     def delete_selected_rows(self) -> None:
-        """Delete 键：删除当前选中的行（QListWidget 选中行），无选中行则删勾选的。"""
+        """P1-10：Delete 键只删当前选中的行；无选中行时直接 return，
+        绝不改删勾选行（v4-features S12 的验收要求）。"""
         rows = [self.list.itemWidget(it).path for it in self.list.selectedItems()
                 if self.list.itemWidget(it) is not None]
         if not rows:
-            rows = [p for p in self._order if self.items[p]["checked"]]
+            return
         self.remove_paths(rows)
 
     # -- 内部 ----------------------------------------------------------------
@@ -531,7 +606,11 @@ class ApkListPanel(QFrame):
                 continue
             visible += 1
             compare_html, has_same = self._compare_for(info)
-            row = _ApkRow(p, info, entry["checked"], notes.get(p, ""),
+            # M5：组内 APK 文件挪走后标红不静默跳过（文件不存在即标红行）。
+            note = notes.get(p, "")
+            if not Path(p).exists():
+                note = "⚠ 文件已移走（不在原路径），请把文件移回来或从列表移除"
+            row = _ApkRow(p, info, entry["checked"], note,
                           compare_html, has_same)
             li = QListWidgetItem(self.list)
             li.setSizeHint(row.sizeHint())

@@ -90,6 +90,16 @@ _ftp_scanner = _try_import("ftp_scanner", lambda: __import__("adbinstall.ftp.sca
 _ftp_endpoints = _try_import("ftp_endpoints", lambda: __import__("adbinstall.ftp.endpoints", fromlist=["load_endpoints"]))
 _errors = _try_import("errors", lambda: __import__("adbinstall.errors", fromlist=["AdbNotFound"]))
 _export_mod = _try_import("export", lambda: __import__("adbinstall.core.export", fromlist=["export_csv"]))
+# v5 新增接口（与核心实施者并行开发：核心未落地时这里记 missing，Qt 用
+# 下面的本地后备实现先顶上；核心落地后自动改调核心版。它们不在 ESSENTIAL
+# 里，缺失不拦启动）。
+_system_theme_mod = _try_import(
+    "system_theme",
+    lambda: __import__("adbinstall.core.system_theme", fromlist=["detect_system_theme"]))
+_wifi_reconnect_mod = _try_import(
+    "wifi_reconnect",
+    lambda: __import__("adbinstall.core.wifi_reconnect",
+                       fromlist=["WifiReconnectManager"]))
 
 # 核心缺失即大声失败：界面不许悄悄跑兜底逻辑
 ESSENTIAL = ["models", "config", "utils", "adb_locator", "adb_client",
@@ -139,8 +149,19 @@ _CORE_KEY_MAP = {
     "device_names": "device_remarks",
 }
 # overlay 只留核心 Settings 没有的 Qt 专属键（P1-8：删掉重复项）
-_OVERLAY_KEYS = {"ftp_port", "dont_show_ftp_warning"}
-OVERLAY_DEFAULTS = {"ftp_port": 2121, "dont_show_ftp_warning": False}
+_OVERLAY_KEYS = {"ftp_port", "dont_show_ftp_warning",
+                 # v6 新增 Qt 专属键（核心 Settings 是 dataclass，未知字段
+                 # 加载时丢弃、保存时 asdict 不含，所以新开关放 overlay，
+                 # 存在设置目录旁的 qt_settings.json 里才持久）。
+                 "check_update_on_startup", "space_precheck_mode",
+                 "concurrency_mode"}
+OVERLAY_DEFAULTS = {"ftp_port": 2121, "dont_show_ftp_warning": False,
+                    # 新 P2-16：启动时检查更新，默认开
+                    "check_update_on_startup": True,
+                    # S2：空间不足时“拦截/只提示”，默认只提示
+                    "space_precheck_mode": "提示",
+                    # M8：并发“自动/手动”，默认手动
+                    "concurrency_mode": "手动"}
 DEFAULTS: dict = {
     "adb_path": None,
     "usb_concurrency": 4,
@@ -170,6 +191,16 @@ DEFAULTS: dict = {
     "scan_cache_ttl_seconds": 600,
     "theme_mode": "light",           # M10：follow_system/light/dark，默认 light 保持 v3 行为
     "track_devices_enabled": False,  # M9：USB 插拔自动刷新，默认关闭
+    # v5 新增（核心 Settings 数据类里已有同名字段，持久化由核心负责；
+    # 这里的 DEFAULTS 只作核心缺失时的回落默认值）。
+    "auto_retry_failed": True,       # M4：超时/瞬断类失败自动重跑一次，默认开
+    "timeout_multiplier": 1.0,       # M5：超时倍率 0.5–2，默认 1
+    "ftp_scan_ports": [2121, 21],    # M6：FTP 扫描端口列表，默认 2121, 21
+    "wifi_reconnect_enabled": True,  # M10：WiFi 断线自动重连，默认开
+    # v6 新增（Qt 专属，见 _OVERLAY_KEYS；这里只作核心缺失时的回落默认值）
+    "check_update_on_startup": True,  # 新 P2-16：启动时检查更新，默认开
+    "space_precheck_mode": "提示",     # S2：空间不足“拦截/只提示”，默认只提示
+    "concurrency_mode": "手动",        # M8：并发自动/手动，默认手动
 }
 
 
@@ -330,10 +361,19 @@ class QtSettings:
 
     def set_device_groups(self, device_id: str, groups,
                           devices=None) -> list[str]:
-        """设置某台设备的分组并保存（未定义的分组名自动新建）。"""
+        """设置某台设备的分组并保存。v5 语义：只接受已定义分组名，未定义名
+        丢弃、不自动新建（core/groups.py:139-141）——所以这里在调
+        set_device_groups 之前，先对未定义的名调 ensure_groups 建组
+        （新 P1-1：分组分配弹窗的“新建分组”输入框否则会静默失效）。"""
         from adbinstall.core import groups as _groups
         if self._core is None:
             return []
+        # 新 P1-1：先建组，再设组（ensure_groups 在核心落地前用本地顶上）。
+        try:
+            from . import v6_compat as _v6
+            groups = _v6.ensure_device_groups(list(groups or []))
+        except Exception:
+            pass
         out = _groups.set_device_groups(self._core, device_id, groups, devices)
         self.save()
         return out
@@ -430,6 +470,340 @@ def parse_subnet(text: str) -> list[str]:
 def local_subnet() -> str:
     """核心 ftp.scanner.local_subnet（自动取本机网段）。"""
     return _ftp_scanner.local_subnet()
+
+
+# ---------------------------------------------------------------------------
+# v5：扫描端口 / 多网段 / 设备附加信息 / 签名冲突 / 失败日志打包 / 汇总
+# （核心新接口未落地时用本地后备实现；核心落地后自动改调核心版，
+#  后备实现即可删除。后备与核心版同签名、同语义。）
+# ---------------------------------------------------------------------------
+def list_local_subnets() -> list[str]:
+    """P1-13：本机各网卡的网段（CIDR），供扫描框下拉切换；取不到返回 []。"""
+    try:
+        return list(_ftp_scanner.list_local_subnets())
+    except Exception:
+        return []
+
+
+def parse_scan_ports(text) -> list[int] | None:
+    """M6：解析“2121, 21, 2122”这类端口列表；非法（非数字/越界/空）返回 None。"""
+    parts = [p.strip() for p in str(text or "").split(",") if p.strip()]
+    if not parts:
+        return None
+    out: list[int] = []
+    for p in parts:
+        try:
+            v = int(p)
+        except (TypeError, ValueError):
+            return None
+        if not 1 <= v <= 65535:
+            return None
+        if v not in out:  # 重复端口去重（不算错，只留一次）
+            out.append(v)
+    return out
+
+
+def get_scan_ports() -> list[int]:
+    """M6：设置里的 FTP 扫描端口列表（默认 [2121, 21]）；读不到/非法时回落默认。"""
+    raw = settings.get("ftp_scan_ports", [2121, 21])
+    if isinstance(raw, (list, tuple)):
+        vals: list[int] = []
+        for v in raw:
+            try:
+                iv = int(v)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= iv <= 65535 and iv not in vals:
+                vals.append(iv)
+        if vals:
+            return vals
+    if isinstance(raw, str):
+        parsed = parse_scan_ports(raw)
+        if parsed:
+            return parsed
+    return [2121, 21]
+
+
+def scan_ports_text() -> str:
+    """M6：扫描框显示用，如 "2121, 21, 2122"。"""
+    return ", ".join(str(p) for p in get_scan_ports())
+
+
+def get_device_extras(device) -> dict | None:
+    """M3：调核心 DeviceManager.get_device_extras（并行取电量/剩余空间/
+    Android 版本，单台 5 秒超时，写回 device 字段）；查不到返回 None。"""
+    try:
+        mgr = get_device_manager()
+        if mgr is None:
+            return None
+        return mgr.get_device_extras(device, timeout_per_device=5.0)
+    except Exception:
+        return None
+
+
+def detect_system_theme() -> str | None:
+    """P1-5：核心系统主题检测（Windows 注册表 / macOS defaults / Linux
+    环境变量）；读不到返回 None。Qt 轮询定时器直接调它（不走调色板，
+    见 qt_app/theme.py 的优先级注释）。"""
+    try:
+        if _system_theme_mod is not None:
+            return _system_theme_mod.detect_system_theme()
+    except Exception:
+        return None
+    return None
+
+
+def load_wifi_reconnect_manager():
+    """M10：核心 WifiReconnectManager 类；核心未落地时返回 None
+    （主窗口用本地同签名后备类顶上）。"""
+    if _wifi_reconnect_mod is not None:
+        return getattr(_wifi_reconnect_mod, "WifiReconnectManager", None)
+    return None
+
+
+def check_signature_conflicts(apks) -> list[str]:
+    """S1：装前签名冲突警告文案。先试核心版（核心实施者落点未定，
+    几个候选模块都试一遍）；都没有时用本地实现：同包名多签名警告，
+    同包同版本码多路径提示疑似重复。只警告、不硬拦。"""
+    for mod_name in ("adbinstall.apk.signature",
+                     "adbinstall.core.install_engine",
+                     "adbinstall.core.export"):
+        try:
+            mod = __import__(mod_name, fromlist=["check_signature_conflicts"])
+            fn = getattr(mod, "check_signature_conflicts", None)
+            if callable(fn):
+                return list(fn(apks) or [])
+        except Exception:
+            continue
+    by_pkg: dict[str, dict] = {}
+    for a in apks or []:
+        pkg = getattr(a, "package_name", "") or ""
+        if not pkg:
+            continue
+        info = by_pkg.setdefault(pkg, {"sigs": set(), "entries": []})
+        sig = getattr(a, "signature_sha256", "") or ""
+        if sig:
+            info["sigs"].add(sig)
+        info["entries"].append(a)
+    warnings: list[str] = []
+    for pkg, info in by_pkg.items():
+        if len(info["sigs"]) > 1:
+            warnings.append(
+                f"包名 {pkg} 有 {len(info['sigs'])} 种不同签名，可能是不同渠道的包，"
+                "混装会签名冲突导致安装失败")
+        by_ver: dict[object, set] = {}
+        for a in info["entries"]:
+            by_ver.setdefault(getattr(a, "version_code", None), set()).add(
+                getattr(a, "path", ""))
+        for vc, paths in by_ver.items():
+            if len(paths) > 1:
+                warnings.append(
+                    f"包名 {pkg}（版本码 {vc}）有 {len(paths)} 个不同文件，"
+                    "疑似重复，确认只装其中一个")
+    return warnings
+
+
+def _log_zip_field(task, key: str, default: str = "") -> str:
+    """失败日志打包：任务对象（InstallTask）与行 dict 两种形状都读得到。"""
+    if isinstance(task, dict):
+        v = task.get(key, default)
+    else:
+        v = getattr(task, key, default)
+    if v is None:
+        return ""
+    return str(v)
+
+
+def _normalize_log_device(d):
+    """失败日志打包：dict 设备 -> SimpleNamespace（核心 build_failure_log_zip
+    用 getattr 读属性，dict 会读空；归一化后核心版能直接用）。"""
+    from types import SimpleNamespace
+    if not isinstance(d, dict):
+        return d
+    return SimpleNamespace(
+        id=d.get("id", d.get("device_id", "")),
+        display_name=d.get("display_name") or d.get("device_name")
+        or d.get("id", ""),
+        manufacturer=d.get("manufacturer", ""),
+        model=d.get("model", ""),
+        android_version=d.get("android_version", ""),
+        sdk_level=d.get("sdk_level"),
+        wifi_ip=d.get("wifi_ip", ""),
+        status=d.get("status", ""))
+
+
+def _normalize_log_task(t):
+    """失败日志打包：行 dict 任务 -> SimpleNamespace（核心版用 t.id / t.device /
+    t.apk 等直接属性，dict 会 AttributeError；归一化后核心版能直接用）。"""
+    from types import SimpleNamespace
+    if not isinstance(t, dict):
+        return t
+    dev = t.get("device")
+    if isinstance(dev, dict):
+        dev = _normalize_log_device(dev)
+    elif isinstance(dev, str):
+        dev = SimpleNamespace(
+            id="", display_name=dev, manufacturer="", model="",
+            android_version="", sdk_level=None, wifi_ip="", status="")
+    elif dev is None:
+        dev = SimpleNamespace(
+            id=t.get("device_id", "") or t.get("device", ""),
+            display_name=t.get("device", "") or t.get("device_id", ""),
+            manufacturer="", model="", android_version="", sdk_level=None,
+            wifi_ip="", status="")
+    apk = t.get("apk")
+    if isinstance(apk, dict):
+        apk = SimpleNamespace(
+            file_name=apk.get("file_name", ""), path=apk.get("path", ""),
+            package_name=apk.get("package_name", ""),
+            version_name=apk.get("version_name", ""),
+            version_code=apk.get("version_code", ""),
+            signature_sha256=apk.get("signature_sha256", ""))
+    elif isinstance(apk, str):
+        apk = SimpleNamespace(file_name=apk, path="",
+                              package_name="", version_name="",
+                              version_code="", signature_sha256="")
+    elif apk is None:
+        apk = SimpleNamespace(file_name=t.get("apk", ""), path="",
+                              package_name="", version_name="",
+                              version_code="", signature_sha256="")
+    return SimpleNamespace(
+        id=t.get("task_id") or t.get("id") or "?",
+        device=dev, apk=apk, status=t.get("status", ""),
+        message=t.get("message", ""),
+        raw_output=t.get("raw") or t.get("raw_output") or "")
+
+
+def build_failure_log_zip(failed_tasks, devices, settings_snapshot,
+                          log_text, out_dir) -> str:
+    """M9：失败日志一键打包。先试核心 core/export.py 的
+    build_failure_log_zip（核心版 zip 内含 failures.txt / devices.json /
+    settings.json / install.log，内容自动脱敏）；核心未落地或调用失败时
+    本地打包：失败任务原文 + 设备信息 + APK 信息 + 设置快照 + 日志全文，
+    文件名带时间戳。返回 zip 路径。"""
+    try:
+        if _export_mod is not None:
+            fn = getattr(_export_mod, "build_failure_log_zip", None)
+            if callable(fn):
+                return str(fn(
+                    [_normalize_log_task(t) for t in (failed_tasks or [])],
+                    [_normalize_log_device(d) for d in (devices or [])],
+                    settings_snapshot, log_text, out_dir))
+    except Exception:
+        pass
+    import zipfile
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / f"adb-fail-{stamp}.zip"
+    fail_lines: list[str] = []
+    for t in failed_tasks or []:
+        dev = t.get("device") if isinstance(t, dict) else getattr(t, "device", None)
+        apk = t.get("apk") if isinstance(t, dict) else getattr(t, "apk", None)
+        dev_name = ""
+        if isinstance(dev, dict):
+            dev_name = str(dev.get("display_name") or dev.get("id") or "")
+        elif dev is not None:
+            dev_name = str(getattr(dev, "display_name", "") or getattr(dev, "id", ""))
+        apk_name = ""
+        if isinstance(apk, dict):
+            apk_name = str(apk.get("display_name") or apk.get("file_name")
+                           or apk.get("path") or "")
+        elif apk is not None:
+            apk_name = str(getattr(apk, "display_name", "")
+                           or getattr(apk, "file_name", "")
+                           or getattr(apk, "path", ""))
+        fail_lines.append(
+            f"设备：{dev_name or _log_zip_field(t, 'device_id') or _log_zip_field(t, 'device')}\n"
+            f"APK：{apk_name or _log_zip_field(t, 'apk')}\n"
+            f"模式：{_log_zip_field(t, 'mode')}\n"
+            f"状态：{_log_zip_field(t, 'status')}\n"
+            f"原因：{_log_zip_field(t, 'message')}\n"
+            f"adb 原文：\n{_log_zip_field(t, 'raw') or _log_zip_field(t, 'raw_output')}\n"
+            "----\n")
+    dev_lines: list[str] = []
+    for d in devices or []:
+        if isinstance(d, dict):
+            dev_lines.append(
+                f"{d.get('id', '')} {d.get('model', '')} "
+                f"Android {d.get('android_version', '')} {d.get('status', '')}")
+        else:
+            dev_lines.append(
+                f"{getattr(d, 'id', '')} {getattr(d, 'model', '')} "
+                f"Android {getattr(d, 'android_version', '')} "
+                f"{getattr(d, 'status', '')}")
+    snap_lines = [f"{k}={v!r}" for k, v in (settings_snapshot or {}).items()]
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("failures.txt", "\n".join(fail_lines) or "（无失败任务）\n")
+        zf.writestr("devices.txt", "\n".join(dev_lines) or "（无设备信息）\n")
+        zf.writestr("settings.txt", "\n".join(snap_lines) or "（无设置快照）\n")
+        zf.writestr("log.txt", log_text or "")
+    return str(path)
+
+
+_CORE_COUNTS_UNVERIFIED: bool | None = None
+
+
+def _core_summarize_counts_unverified() -> bool:
+    """S4 探针：核心 summarize_by_device 是否已把 UNVERIFIED 计入失败
+    （v4-audit P1-7 的修法）。探一次缓存结果：核心修好后 Qt 的补计自动停用，
+    不会重复计。"""
+    global _CORE_COUNTS_UNVERIFIED
+    if _CORE_COUNTS_UNVERIFIED is not None:
+        return _CORE_COUNTS_UNVERIFIED
+    result = False
+    try:
+        from types import SimpleNamespace
+        probe = SimpleNamespace(
+            device=SimpleNamespace(id="__probe__", display_name="__probe__"),
+            apk=SimpleNamespace(display_name="x"),
+            status=InstallStatus.UNVERIFIED, message="")
+        rows = _export_mod.summarize_by_device([probe])
+        result = bool(rows) and rows[0].get("failed", 0) == 1
+    except Exception:
+        result = False
+    _CORE_COUNTS_UNVERIFIED = result
+    return result
+
+
+def summarize_result_rows(rows: list[dict]) -> list[dict]:
+    """S4：Qt 结果行 dict -> 核心 summarize_by_device() 聚合，Qt 侧不再自算。
+
+    返回每行 {"device", "device_id", "total", "success", "failed",
+    "pushed", "skipped", "missing": [APK 名…]}，失败设备排前面。
+    核心尚未把 UNVERIFIED 计入失败时，Qt 在此按 v4 口径补计（失败数+1
+    并进缺包）；核心修好后探针测到，补计自动停用，行为保持不变。"""
+    from types import SimpleNamespace
+    tasks = []
+    for r in rows or []:
+        status = str(r.get("status", "")).upper()
+        st = (InstallStatus[status] if status in InstallStatus.__members__
+              else InstallStatus.PENDING)
+        tasks.append(SimpleNamespace(
+            device=SimpleNamespace(id=r.get("device_id") or "",
+                                   display_name=r.get("device") or ""),
+            apk=SimpleNamespace(display_name=r.get("apk") or ""),
+            status=st, message=r.get("message") or ""))
+    core_rows = _export_mod.summarize_by_device(tasks)
+    out = [{"device": row.get("device", ""), "device_id": row.get("device_id", ""),
+            "total": row.get("total", 0), "success": row.get("success", 0),
+            "failed": row.get("failed", 0), "pushed": row.get("pushed", 0),
+            "skipped": row.get("skipped", 0),
+            "missing": list(row.get("missing") or [])}
+           for row in core_rows]
+    if not _core_summarize_counts_unverified():
+        by_id = {row["device_id"]: row for row in out}
+        for r in rows or []:
+            if str(r.get("status", "")).upper() != "UNVERIFIED":
+                continue
+            row = by_id.get(r.get("device_id") or r.get("device", ""))
+            if row is None:
+                continue
+            row["failed"] += 1
+            if r.get("apk") and r["apk"] not in row["missing"]:
+                row["missing"].append(r["apk"])
+    out.sort(key=lambda r: (r["failed"] == 0, -r["failed"], -len(r["missing"])))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -844,7 +1218,12 @@ def _install_options(options: dict):
         usb_concurrency=int(options.get("usb_concurrency", 4)),
         wifi_concurrency=int(options.get("wifi_concurrency", 2)),
         global_concurrency=int(options.get(
-            "global_concurrency", settings.get("global_concurrency", 8))))
+            "global_concurrency", settings.get("global_concurrency", 8))),
+        # M8：并发自动/手动（"auto"/"manual"，默认手动）；auto 时
+        # BatchEngine 每批开始前调 suggest_concurrency 微调并发。
+        concurrency_mode=("auto" if str(options.get(
+            "concurrency_mode", "manual") or "manual").lower() == "auto"
+            else "manual"))
 
 
 def make_adb_engine(options: dict, on_task, on_log, on_engine):

@@ -7,9 +7,10 @@
 """
 from __future__ import annotations
 
+import time
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
+    QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
     QLineEdit, QPushButton, QVBoxLayout, QWidget,
 )
 
@@ -49,7 +50,7 @@ class _Card(QWidget):
     def __init__(self, key: str, title: str, sub: str, status: str,
                  badge: str, checked: bool, progress_text: str = "",
                  is_wifi: bool = False, parent=None,
-                 show_groups: bool = False) -> None:
+                 show_groups: bool = False, extras_html: str = "") -> None:
         super().__init__(parent)
         self.key = key
         dot, color, tip = STATUS_DOT.get(status, STATUS_DOT["UNKNOWN"])
@@ -81,6 +82,14 @@ class _Card(QWidget):
         sub_lbl.setObjectName("subLabel")
         sub_lbl.setWordWrap(True)
         text.addWidget(sub_lbl)
+        # M3：电量/剩余空间行（第二行后追加）：如“🔋 82% · 剩余 12.3 GB”；
+        # 查不到的项不显示；低电量/空间不足时对应片段着色（富文本）。
+        self.extras_lbl = QLabel(extras_html)
+        self.extras_lbl.setObjectName("extrasLabel")
+        self.extras_lbl.setTextFormat(Qt.RichText)
+        self.extras_lbl.setWordWrap(True)
+        self.extras_lbl.setVisible(bool(extras_html))
+        text.addWidget(self.extras_lbl)
         # P1-14：进度行常驻（空时隐藏），行级更新只改这一行，不重建列表
         self.prog_lbl = QLabel(progress_text)
         self.prog_lbl.setStyleSheet("color: #0969DA; font-size: 12px;")
@@ -150,7 +159,7 @@ class DevicePanel(QFrame):
     refresh_requested = Signal()
     refresh_cancel_requested = Signal()
     wifi_dialog_requested = Signal()
-    scan_requested = Signal(str, int)   # (subnet_text, port)
+    scan_requested = Signal(str, object)  # (subnet_text, ports: list[int])
     scan_cancel_requested = Signal()
     ftp_add_requested = Signal()
     guide_scan_requested = Signal()
@@ -174,6 +183,11 @@ class DevicePanel(QFrame):
         self._collapsed: set[str] = set()
         # P1-14 / P2-5：进度字典是实例属性，不再是类属性（多实例不再共享）
         self._device_progress: dict[str, tuple[int, int] | None] = {}
+        # M3：已选 APK 总大小（字节，主窗口随选中变化同步进来），用于卡片
+        # 上“剩余空间装不下已选 APK”时标红；0 表示还没选 APK，不标红。
+        self._apk_total_size: int = 0
+        # M6/P1-13：本次扫描用的端口列表（默认读设置 ftp_scan_ports）。
+        self._scan_ports: list[int] = list(core.get_scan_ports())
 
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 10, 10, 10)
@@ -229,13 +243,29 @@ class DevicePanel(QFrame):
         scan_layout.setSpacing(6)
         row = QHBoxLayout()
         row.addWidget(QLabel("网段"))
-        self.subnet_edit = QLineEdit(core.settings.get("last_scan_subnet") or core.local_subnet())
+        # P1-13：网段下拉（可手填）：本机各网卡的网段（调核心
+        # list_local_subnets），多网卡/VPN 环境可切换；lineEdit 沿用
+        # subnet_edit 这个名字，旧调用方（主窗口/测试）不用改。
+        self.subnet_combo = QComboBox()
+        self.subnet_combo.setEditable(True)
+        self.subnet_combo.setMinimumWidth(170)
+        self.subnet_combo.setToolTip("本机网卡网段（多网卡可切换）；也可直接手填")
+        current_subnet = core.settings.get("last_scan_subnet") or core.local_subnet()
+        for s in core.list_local_subnets():
+            if s and self.subnet_combo.findText(s) < 0:
+                self.subnet_combo.addItem(s)
+        if current_subnet and self.subnet_combo.findText(current_subnet) < 0:
+            self.subnet_combo.insertItem(0, current_subnet)
+        self.subnet_combo.setCurrentText(current_subnet or "")
+        self.subnet_edit = self.subnet_combo.lineEdit()
         self.subnet_edit.setPlaceholderText("如 192.168.101.0/24")
-        row.addWidget(self.subnet_edit, 1)
-        row.addWidget(QLabel("端口"))
-        self.port_edit = QLineEdit(str(core.settings.get("ftp_port", 2121)))
-        self.port_edit.setFixedWidth(64)
-        row.addWidget(self.port_edit)
+        row.addWidget(self.subnet_combo, 1)
+        # M6：扫描端口来自设置里的 ftp_scan_ports 列表，这里只展示，
+        # 改端口去“高级设置 → FTP 扫描端口”。
+        self.scan_ports_lbl = QLabel(f"端口：{core.scan_ports_text()}")
+        self.scan_ports_lbl.setObjectName("hintLabel")
+        self.scan_ports_lbl.setToolTip("扫描时用的端口列表，在“高级设置 → FTP 扫描端口”里改")
+        row.addWidget(self.scan_ports_lbl)
         self.scan_btn = QPushButton("🔍 扫描局域网 FTP 设备")
         self.scan_btn.clicked.connect(self._on_scan_clicked)
         row.addWidget(self.scan_btn)
@@ -311,6 +341,16 @@ class DevicePanel(QFrame):
         self._rebuild()
 
     def set_devices(self, devices: list) -> None:
+        # S5：缓存里的已知设备置顶（标“上次扫到”），新扫到的排后面。
+        # 已知集取自上次刷新前（本次新出现的这次不标，下次才标）。
+        try:
+            from . import v6_compat as _v6
+            known = _v6.known_device_ids()
+        except Exception:
+            known = set()
+        devices = sorted(devices,
+                         key=lambda d: (getattr(d, "id", "") not in known,
+                                        str(getattr(d, "id", "") or "")))
         self.devices = devices
         for d in devices:
             if d.is_selected:
@@ -318,6 +358,10 @@ class DevicePanel(QFrame):
             elif d.id in self._selected and not d.is_selected:
                 self._selected.discard(d.id)
         self._rebuild()
+        try:
+            _v6.record_known_devices(devices)
+        except Exception:
+            pass
 
     def set_ftp_devices(self, ftp_devices: list[dict]) -> None:
         self.ftp_devices = ftp_devices
@@ -361,14 +405,25 @@ class DevicePanel(QFrame):
         self._scanning = scanning
         self.scan_btn.setEnabled(not scanning)
         self.scan_btn.setText("取消扫描" if scanning else "🔍 扫描局域网 FTP 设备")
-        self.subnet_edit.setEnabled(not scanning)
-        self.port_edit.setEnabled(not scanning)
+        self.subnet_combo.setEnabled(not scanning)
         self.scan_cancel_btn.setVisible(scanning)
         self.scan_progress_lbl.setVisible(scanning)
 
+    def set_scan_ports(self, ports) -> None:
+        """M6：记下本次扫描用的端口列表，并刷新扫描框的端口展示。"""
+        try:
+            self._scan_ports = [int(p) for p in (ports or [])]
+        except (TypeError, ValueError):
+            self._scan_ports = list(core.get_scan_ports())
+        if not self._scan_ports:
+            self._scan_ports = list(core.get_scan_ports())
+        self.scan_ports_lbl.setText(
+            "端口：" + ", ".join(str(p) for p in self._scan_ports))
+
     def set_scan_progress(self, scanned: int, total: int, found: int, elapsed: float) -> None:
+        ports = ", ".join(str(p) for p in self._scan_ports)
         self.scan_progress_lbl.setText(
-            f"已扫 {scanned}/{total} · 已发现 {found} 台 · 用时 {elapsed:.0f} 秒")
+            f"正在扫端口：{ports} · 已扫 {scanned}/{total} · 已发现 {found} 台 · 用时 {elapsed:.0f} 秒")
         if elapsed > 30:
             self.scan_progress_lbl.setText(
                 self.scan_progress_lbl.text() + "（网络较慢，仍在扫描…）")
@@ -376,6 +431,17 @@ class DevicePanel(QFrame):
     def set_scan_finished_text(self, text: str) -> None:
         self.scan_progress_lbl.setVisible(True)
         self.scan_progress_lbl.setText(text)
+
+    def set_apk_total_size(self, total_bytes: int) -> None:
+        """M3：主窗口随 APK 选中变化同步已选总大小；变了才重建卡片
+        （空间不足标红要实时跟上已选 APK）。"""
+        try:
+            total_bytes = int(total_bytes or 0)
+        except (TypeError, ValueError):
+            total_bytes = 0
+        if total_bytes != self._apk_total_size:
+            self._apk_total_size = total_bytes
+            self._rebuild()
 
     def set_device_progress(self, device_id: str, done: int, total: int) -> None:
         """P1-14 单台进度：只改该卡片的进度行，不重建列表。"""
@@ -428,11 +494,11 @@ class DevicePanel(QFrame):
         return name in self._collapsed
 
     def select_group(self, name: str, select: bool) -> None:
-        """按组全选/全不选（只动该主分组下的设备；折叠起来的组也能选，
-        因为选中存在 _selected 集合里，不依赖卡片是否显示）。"""
-        order = self._defined_groups()
+        """P1-12：按组全选/全不选按 name in d.groups 判定（多分组设备的
+        次分组也能选中它），不只比主分组；折叠起来的组也能选，因为选中
+        存在 _selected 集合里，不依赖卡片是否显示。"""
         for d in self.devices:
-            if self._primary_group(d, order) == name:
+            if name in (getattr(d, "groups", None) or []):
                 if select:
                     self._selected.add(d.id)
                 else:
@@ -464,17 +530,11 @@ class DevicePanel(QFrame):
             self.scan_cancel_requested.emit()
             return
         subnet = self.subnet_edit.text().strip()
-        try:
-            port = int(self.port_edit.text().strip())
-        except ValueError:
-            port = 2121
-        if not (1 <= port <= 65535):
-            self.port_edit.setProperty("error", "true")
-            self.port_edit.style().unpolish(self.port_edit)
-            self.port_edit.style().polish(self.port_edit)
-            return
-        self.port_edit.setProperty("error", "false")
-        self.scan_requested.emit(subnet, port)
+        # M6：扫描端口用设置里的 ftp_scan_ports 列表（默认 2121, 21），
+        # 不再只扫扫描框里的单个端口。
+        ports = core.get_scan_ports()
+        self.set_scan_ports(ports)
+        self.scan_requested.emit(subnet, ports)
 
     def _copy_guide(self) -> None:
         from PySide6.QtWidgets import QApplication
@@ -631,6 +691,40 @@ class DevicePanel(QFrame):
                 return d.get("nickname", "") or key
         return key
 
+    def _extras_html(self, d) -> str:
+        """M3：设备卡片电量/剩余空间行，如“🔋 82% · 剩余 12.3 GB”。
+
+        - 电量 <15% 黄字、<5% 红字；查不到电量不显示该段；
+        - 剩余空间装不下已选 APK 总大小时红字；查不到空间不显示该段。
+        返回富文本（空字符串表示两项都查不到，不占行）。"""
+        bits: list[str] = []
+        battery = getattr(d, "battery_level", None)
+        if battery is not None:
+            try:
+                b = int(battery)
+            except (TypeError, ValueError):
+                b = None
+            if b is not None:
+                if b < 5:
+                    bits.append(f"<span style='color:#D1242F'>🔋 {b}%</span>")
+                elif b < 15:
+                    bits.append(f"<span style='color:#B45309'>🔋 {b}%</span>")
+                else:
+                    bits.append(f"🔋 {b}%")
+        free = getattr(d, "free_space_bytes", None)
+        if free is not None:
+            try:
+                free_n = int(free)
+            except (TypeError, ValueError):
+                free_n = None
+            if free_n is not None:
+                text = f"剩余 {core.format_size(free_n)}"
+                if self._apk_total_size > 0 and free_n < self._apk_total_size:
+                    bits.append(f"<span style='color:#D1242F'>{text}</span>")
+                else:
+                    bits.append(text)
+        return " · ".join(bits)
+
     def _adb_card(self, d) -> _Card:
         title = core.device_display_name(d) or "未知设备"
         serial = core.short_serial(d.id) if ":" not in d.id else d.id
@@ -641,20 +735,56 @@ class DevicePanel(QFrame):
         groups = list(getattr(d, "groups", None) or [])
         if groups:
             sub += " · 分组：" + "、".join(groups)
+        # S5：缓存里的已知设备标“上次扫到”（set_devices 已把已知设备置顶）。
+        try:
+            from . import v6_compat as _v6
+            if d.id in _v6.known_device_ids():
+                sub += " · 上次扫到"
+            # S4：总掉线的设备标“连接不稳定”（is_unstable：最近 10 次里掉线 ≥4 次）。
+            unstable = _v6.is_unstable(d.id)
+            events = _v6.recent_events(d.id, limit=10)
+        except Exception:
+            unstable, events = False, []
+        if unstable:
+            sub += " · 连接不稳定"
         prog = ""
         p = self._device_progress.get(d.id)
         if p:
             prog = f"该台 {p[0]}/{p[1]}"
         status = d.status
-        return _Card(d.id, title, sub, status,
+        card = _Card(d.id, title, sub, status,
                      "WiFi" if d.connection_type == "WIFI" else "USB",
                      d.id in self._selected, prog,
-                     is_wifi=d.connection_type == "WIFI", show_groups=True)
+                     is_wifi=d.connection_type == "WIFI", show_groups=True,
+                     extras_html=self._extras_html(d))
+        # S4：卡片悬停看最近 10 次上下线（设备卡片悬停/详情）。
+        if events:
+            def _event_line(e):
+                # 核心格式 {"event": "online"/"offline", "at": epoch 秒}；
+                # 兼容旧格式 {"online": bool, "at": str}。
+                if "event" in e:
+                    online = e.get("event") == "online"
+                else:
+                    online = bool(e.get("online"))
+                at = e.get("at", "")
+                if isinstance(at, (int, float)) and at:
+                    at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(at))
+                return ("上线 " if online else "掉线 ") + str(at)
+            lines = [_event_line(e) for e in events]
+            tip = "最近上下线：\n" + "\n".join(lines)
+            if unstable:
+                tip += "\n连接不稳定：最近 10 次里掉线 4 次以上，重连会更保守。"
+            card.setToolTip(tip)
+        return card
 
     def _ftp_card(self, d: dict) -> _Card:
         title = d.get("nickname") or "未识别设备"
         matched = d.get("matched_name")
         sub = f"{d['host']}:{d['port']}"
+        # M7：合并后的行两个 IP 都可见（ips 来自 merge_scan_results）。
+        ips = [str(x) for x in (d.get("ips") or []) if str(x)]
+        if len(ips) > 1:
+            sub += " · IP：" + "、".join(ips)
         # P1-14：只在核心真的给了 rtt_ms 时才显示响应时间，否则去掉该字段
         if d.get("rtt_ms") is not None:
             sub += f" · 响应 {d['rtt_ms']}ms"

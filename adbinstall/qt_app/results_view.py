@@ -40,6 +40,39 @@ VERIFY_TEXT = {
 }
 # FTP 进行中状态文案覆盖
 FTP_RUNNING = "传输中…"
+# F31 文案一致性：Qt/Tk/核心三路对同一状态的文案对齐表。
+# 核心（core/export.py STATUS_TEXT、core/history.py _STATUS_TEXT）用短词
+# （成功/失败/跳过/已推送/未校验/等待中/进行中）；Qt/Tk 结果表用带图标的
+# 展示文案（“✓ 已安装”“✓ 已送达，待手动安装”……），两者是“短词 → 展示文案”
+# 的同一映射，不是两套说法。status_text_alignment() 返回该映射，供测试
+# 断言：Qt 的展示文案与 Tk 的 RESULT_TEXT 逐项一致，且每个状态都能
+# 对回核心的短词（PUSHED 的核心短词是“已推送”，展示文案是 UX §5.3 定死的
+# “已送达，待手动安装”，映射里写清这对别名）。
+QT_STATUS_TO_CORE = {
+    "PENDING": "等待中",
+    "RUNNING": "进行中",
+    "SUCCESS": "成功",
+    "FAILED": "失败",
+    "SKIPPED": "跳过",
+    "PUSHED": "已推送",      # 展示文案“已送达，待手动安装”是“已推送”的同义显示
+    "UNVERIFIED": "未校验",
+}
+
+
+def status_text_alignment() -> dict:
+    """F31：返回 {状态: (Qt 展示文案, 核心短词)}，供测试断言三路一致。"""
+    from adbinstall.core.export import STATUS_TEXT as _core_text
+    from adbinstall.models import InstallStatus as _st
+    out = {}
+    for key, core_word in QT_STATUS_TO_CORE.items():
+        qt_text = STATUS_TEXT.get(key, ("", ""))[0]
+        core_text = _core_text.get(_st(key), "")
+        out[key] = {"qt": qt_text, "core": core_text,
+                    "core_word": core_word,
+                    "matches_core": core_text == core_word}
+    return out
+
+
 # 列号（设备上位置列 = 5）
 COL_REMOTE = 5
 
@@ -60,6 +93,8 @@ class ResultsPanel(QFrame):
     switch_to_ftp_requested = Signal(str)    # task_id
     uninstall_reinstall_requested = Signal(str)  # M6：task_id
     export_requested = Signal()
+    # M9：结果页“打包失败日志”按钮 -> 主窗口调核心 build_failure_log_zip
+    pack_failure_log_requested = Signal()
     # P1-4：结果行右键菜单“跳过这一项” -> 主窗口调引擎 cancel_task
     skip_one_requested = Signal(str)         # task_id
     # P2-13：失败行详情里的一键动作（errors.py 的 action）
@@ -76,6 +111,7 @@ class ResultsPanel(QFrame):
         self._log_lines: list[str] = []  # 日志全量行（搜索时重建显示）
         self._view = "tasks"  # M8：tasks | summary
         self._row_index: dict[str, int] = {}
+        self._device_filter = "全部设备"  # S7：结果表按设备筛选（与状态筛选叠加）
 
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 10, 10, 10)
@@ -104,6 +140,12 @@ class ResultsPanel(QFrame):
         self.filter_combo.addItems(["全部", "成功", "失败", "未校验", "跳过", "已送达"])
         self.filter_combo.currentTextChanged.connect(self._on_filter)
         head.addWidget(self.filter_combo)
+        # S7：结果表“只看这一台”——按设备筛选下拉，与状态筛选可叠加。
+        self.device_combo = QComboBox()
+        self.device_combo.addItem("全部设备")
+        self.device_combo.setToolTip("只看这一台设备的任务（与状态筛选叠加）")
+        self.device_combo.currentTextChanged.connect(self._on_device_filter)
+        head.addWidget(self.device_combo)
         # S7：结果表搜索框（按设备/APK/包名/状态关键词过滤）
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("搜索结果…（设备 / APK / 包名 / 状态）")
@@ -114,6 +156,12 @@ class ResultsPanel(QFrame):
         self.retry_failed_btn.setEnabled(False)
         self.retry_failed_btn.clicked.connect(self.retry_failed_requested.emit)
         head.addWidget(self.retry_failed_btn)
+        # M9：失败日志一键打包（无失败任务时置灰，见 _update_retry_button）
+        self.pack_log_btn = QPushButton("打包失败日志")
+        self.pack_log_btn.setEnabled(False)
+        self.pack_log_btn.setToolTip("把失败任务的 adb 原文 + 设备/APK 信息 + 设置快照打成一个 zip")
+        self.pack_log_btn.clicked.connect(self.pack_failure_log_requested.emit)
+        head.addWidget(self.pack_log_btn)
         export_btn = QPushButton("导出日志")
         export_btn.clicked.connect(self.export_requested.emit)
         head.addWidget(export_btn)
@@ -188,6 +236,10 @@ class ResultsPanel(QFrame):
         self.detail_next = QLabel("")
         self.detail_next.setObjectName("subLabel")
         self.detail_next.setWordWrap(True)
+        # P2-7：分包失败时“下一步”里带 bundletool 下载链接（可点），
+        # 所以这里用富文本并允许点开外部链接。
+        self.detail_next.setTextFormat(Qt.RichText)
+        self.detail_next.setOpenExternalLinks(True)
         d.addWidget(self.detail_next)
         # M1：验证行（成功行显示“已验证/版本不符/无法验证 + 设备上版本”）
         self.detail_verify = QLabel("")
@@ -249,9 +301,32 @@ class ResultsPanel(QFrame):
         remote_path, progress_text, verify, installed_version}] —— 全量重建。"""
         self.tasks = {t["task_id"]: t for t in tasks}
         self._order = [t["task_id"] for t in tasks]
+        self._refresh_device_combo()
         self._rebuild_table()
         self._rebuild_summary_view()
         self._update_retry_button()
+
+    def _refresh_device_combo(self) -> None:
+        """S7：按当前任务里的设备名重建“只看这一台”下拉（保持已选值）。"""
+        cur = self._device_filter
+        names = sorted({str(t.get("device", "") or t.get("device_id", ""))
+                        for t in self.tasks.values()} - {""})
+        self.device_combo.blockSignals(True)
+        self.device_combo.clear()
+        self.device_combo.addItem("全部设备")
+        for n in names:
+            self.device_combo.addItem(n)
+        self.device_combo.blockSignals(False)
+        if cur in names:
+            self.device_combo.setCurrentText(cur)
+            self._device_filter = cur
+        else:
+            self.device_combo.setCurrentIndex(0)
+            self._device_filter = "全部设备"
+
+    def _on_device_filter(self, text: str) -> None:
+        self._device_filter = text or "全部设备"
+        self._rebuild_table()
 
     def update_task(self, task_id: str, **fields) -> None:
         """P1-14：只改变化的单元格；状态进出筛选可见范围时才重建。"""
@@ -303,36 +378,17 @@ class ResultsPanel(QFrame):
             self._rebuild_summary_view()
 
     def summary_rows(self) -> list[dict]:
-        """M8：按设备聚合（供汇总视图与测试用）。失败设备排前面。"""
-        agg: dict[str, dict] = {}
-        for tid in self._order:
-            t = self.tasks[tid]
-            key = t.get("device_id") or t.get("device", "")
-            row = agg.setdefault(key, {
-                "device": t.get("device", ""), "device_id": key,
-                "total": 0, "success": 0, "failed": 0, "pushed": 0,
-                "skipped": 0, "missing": []})
-            row["total"] += 1
-            s = t.get("status")
-            if s == "SUCCESS":
-                row["success"] += 1
-            elif s == "FAILED":
-                row["failed"] += 1
-                row["missing"].append(t.get("apk", ""))
-            elif s == "UNVERIFIED":
-                # P1-6：未校验计入失败并进缺包（设备行不再“总数 5、成功 4
-                # 却看不出第 5 个去哪了”）
-                row["failed"] += 1
-                row["missing"].append(t.get("apk", ""))
-            elif s == "PUSHED":
-                row["pushed"] += 1
-            elif s == "SKIPPED":
-                row["skipped"] += 1
-                row["missing"].append(t.get("apk", ""))
-        rows = list(agg.values())
-        # 失败设备排前面标红；其次按失败数、缺包数排
-        rows.sort(key=lambda r: (r["failed"] == 0, -r["failed"], -len(r["missing"])))
-        return rows
+        """S4：按设备聚合改调核心 summarize_by_device()（经 core_adapter），
+        Qt 侧不再自算副本；汇总视图行为不变（失败设备排前面，UNVERIFIED
+        计入失败并进缺包——核心未修 P1-7 时由 core_adapter 补计）。"""
+        from . import core_adapter as _core
+        rows = [{
+            "task_id": tid, "device": t.get("device", ""),
+            "device_id": t.get("device_id") or t.get("device", ""),
+            "apk": t.get("apk", ""), "mode": t.get("mode", ""),
+            "status": t.get("status", ""), "message": t.get("message", ""),
+        } for tid in self._order for t in [self.tasks[tid]]]
+        return _core.summarize_result_rows(rows)
 
     # -- 内部 ----------------------------------------------------------------
     def _matches_search(self, t: dict) -> bool:
@@ -355,11 +411,18 @@ class ResultsPanel(QFrame):
         ok = {"全部": True,
               # P1-14：筛选“成功”不藏起 PUSHED 行
               "成功": s in ("SUCCESS", "PUSHED"),
-              "失败": s == "FAILED",
+              # P2-22：与 Tk 统一口径——“失败”含 FAILED + UNVERIFIED，
+              # “未校验”单列保留（只看 UNVERIFIED 时仍可用）。
+              "失败": s in ("FAILED", "UNVERIFIED"),
               # P1-6：新增“未校验”筛选（UNVERIFIED 不再只在“全部”里可见）
               "未校验": s == "UNVERIFIED",
               "跳过": s == "SKIPPED",
               "已送达": s == "PUSHED"}.get(f, True)
+        # S7：按设备筛选（与状态筛选叠加；设备名或设备 id 任一命中即算）。
+        if ok and self._device_filter != "全部设备":
+            want = self._device_filter
+            ok = (str(t.get("device", "")) == want
+                  or str(t.get("device_id", "")) == want)
         return ok and self._matches_search(t)
 
     def _on_filter(self, text: str) -> None:
@@ -398,9 +461,17 @@ class ResultsPanel(QFrame):
         self.retry_failed_btn.setEnabled(n > 0)
         self.retry_failed_btn.setText(
             f"仅重试失败项（{n}）" if n else "仅重试失败项（暂无失败项）")
+        # M9：有 FAILED 或 UNVERIFIED 任务时才可打包；都没有时按钮置灰。
+        has_failed = any(t.get("status") in ("FAILED", "UNVERIFIED")
+                         for t in self.tasks.values())
+        self.pack_log_btn.setEnabled(has_failed)
 
     def _status_text(self, t: dict) -> tuple[str, str]:
         status, color = STATUS_TEXT.get(t.get("status", "PENDING"), ("", "#8A8A8A"))
+        # P2-7：分包任务在结果表有独立状态——状态文案后标“（分包）”，
+        # 与普通安装一眼区分（分包走 bundletool，失败原因与下一步不同）。
+        if t.get("is_split"):
+            status = status + "（分包）"
         if t.get("mode") == "FTP" and t.get("status") == "RUNNING":
             status = t.get("progress_text") or FTP_RUNNING
         verify = t.get("verify")
@@ -544,7 +615,15 @@ class ResultsPanel(QFrame):
             reason, nxt = translate(t.get("raw") or t.get("message", ""),
                                     t.get("mode", "ADB"))
             self.detail_reason.setText(f"✗ {reason}")
-            self.detail_next.setText(f"下一步：{nxt}")
+            next_text = f"下一步：{nxt}"
+            if t.get("is_split"):
+                # P2-7：分包失败时“下一步”里直接给可点的 bundletool 下载链接。
+                next_text += (
+                    "<br>分包安装需要 bundletool："
+                    "<a href=\"https://github.com/google/bundletool/releases\">"
+                    "下载 bundletool</a>（下载最新版 bundletool-*.jar，放到 adb "
+                    "所在的 platform-tools 目录旁，或加入系统 PATH 后重试）。")
+            self.detail_next.setText(next_text)
             code = failure_code(t.get("raw") or t.get("message", ""))
             self.detail_code.setText(f"原因码：Failure [{code}]" if code else "")
             self.detail_remote.setText("")

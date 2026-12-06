@@ -65,6 +65,7 @@ class DeviceManager:
         dev.status = status
         dev.is_online = status == DeviceStatus.ONLINE
         if dev.is_online:
+            dev.disconnected = False  # v5 P1-11：再次出现时清掉“已断开”标记
             dev.last_seen_at = now  # S8：上次在线时间（在线时每次刷新都更新）
         dev.connection_type = (ConnectionType.WIFI if ":" in device_id
                                else ConnectionType.USB)
@@ -138,18 +139,20 @@ class DeviceManager:
                 done += 1
                 if on_progress:
                     on_progress(done, len(found))
-        # 消失的 USB 设备移除；消失的 WiFi 设备标 OFFLINE 保留
+        # v5 P1-11：刷新后消失的设备（USB 与 WiFi 一样）标 OFFLINE 保留，
+        # 带 disconnected=True“已断开”标记，不直接移除；选中不丢
+        # （_upsert 已保留 is_selected/remark）。
         found_ids = {dev_id for dev_id, _ in found}
         with self._lock:
             kept = []
             for d in self.devices:
                 if d.id in found_ids:
                     kept.append(d)
-                elif d.connection_type == ConnectionType.WIFI:
+                else:
                     d.status = DeviceStatus.OFFLINE
                     d.is_online = False
+                    d.disconnected = True
                     kept.append(d)
-                # USB 消失 -> 移除
             self.devices = kept
         return self.snapshot()
 

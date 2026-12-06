@@ -29,6 +29,7 @@ class SplitInfo:
     split_apks: list[str] = field(default_factory=list)  # 容器内全部 *.apk 条目
     base_apk: str | None = None   # 用于读包名/版本的内层 APK 条目名
     reason: str = ""              # 判定依据（展示用）
+    corrupt: bool = False         # v5 P2-25：分包容器损坏（扩展名是分包但 zip 打不开）
 
 
 def _apk_entries(names: list[str]) -> list[str]:
@@ -49,6 +50,22 @@ def detect_split(path: str | Path, zf: zipfile.ZipFile | None = None) -> SplitIn
     """检测一个文件是不是分包。zf 可传入已打开的 ZipFile（避免重复打开）。"""
     p = Path(path)
     ext = p.suffix.lower()
+    # v5 P2-25：扩展名已是分包容器、但 zip 打不开时，绝不能当成普通 APK
+    # 走解析失败——直接识别为“分包容器损坏”，给可操作的提示。
+    if ext in SPLIT_EXTENSIONS:
+        try:
+            probe = zf if zf is not None else zipfile.ZipFile(p)
+            try:
+                probe.namelist()
+            finally:
+                if zf is None:
+                    probe.close()
+        except (zipfile.BadZipFile, OSError) as exc:
+            log.debug("分包检测：%s 是 %s 但 zip 已损坏：%s", p.name, ext, exc)
+            return SplitInfo(is_split=True, kind=ext[1:], corrupt=True,
+                             reason=f"分包容器损坏：{ext} 文件不是有效的 zip，"
+                                    "打不开（文件可能没传完或已损坏），"
+                                    "请重新下载/重新导出后再试")
     close_after = False
     try:
         if zf is None:
@@ -91,3 +108,37 @@ def read_base_apk_bytes(path: str | Path, info: SplitInfo) -> bytes | None:
     except (zipfile.BadZipFile, KeyError, OSError) as exc:
         log.debug("读分包内层 APK %s 失败：%s", info.base_apk, exc)
         return None
+
+
+def extract_split_apks(path: str | Path, dest_dir: str | Path,
+                       info: SplitInfo | None = None) -> list[Path]:
+    """v5 P1-1：把 .xapk/.apkm（或 zip-splits）容器里的 APK 全解出来。
+
+    base APK 排第一位，其余按条目名排序；解包失败抛 ValueError（人话原因，
+    调用方直接当任务失败消息）。dest_dir 由调用方建临时目录并负责清理。
+    """
+    p = Path(path)
+    dest = Path(dest_dir)
+    dest.mkdir(parents=True, exist_ok=True)
+    if info is None:
+        info = detect_split(p)
+    if info.corrupt:
+        raise ValueError(info.reason or f"分包容器损坏：{p.name} 打不开")
+    if not info.is_split or not info.split_apks:
+        raise ValueError(f"{p.name} 不是分包容器，内含 0 个 APK，无法解包安装")
+    try:
+        with zipfile.ZipFile(p) as zf:
+            out: list[Path] = []
+            ordered = ([info.base_apk] if info.base_apk else []) + [
+                n for n in info.split_apks if n != info.base_apk]
+            for entry in ordered:
+                if not entry:
+                    continue
+                # 只取条目文件名，绝不按容器内路径写盘（防 Zip Slip）。
+                target = dest / Path(entry).name
+                target.write_bytes(zf.read(entry))
+                out.append(target)
+            return out
+    except (zipfile.BadZipFile, KeyError, OSError) as exc:
+        raise ValueError(f"分包容器损坏：解包 {p.name} 失败（{exc}），"
+                         "请重新下载/重新导出后再试") from exc

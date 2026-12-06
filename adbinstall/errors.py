@@ -221,6 +221,117 @@ def classify_install_failure(raw_output: str) -> dict:
             "raw_output": exc.raw_output}
 
 
+# v5 M4：永不自动重跑的失败原文标记（签名/空间/降级/包本身问题）。
+# 命中其中任何一个即不重跑，即使原文里同时出现“超时”等词也不重跑。
+# v6 G-12：补中文标记——自定义 executor 若把翻译后中文文案当 raw 传进来，
+# 英文 INSTALL_FAILED_* 匹配不到，中文签名失败会因含“超时”二字被误重跑；
+# 中文标记让“签名校验超时”这类拼接文案同样命中永不重跑。
+_NEVER_RETRY_MARKERS = (
+    "INSTALL_FAILED_VERSION_DOWNGRADE",
+    "INSTALL_FAILED_INSUFFICIENT_STORAGE",
+    "INSTALL_FAILED_UPDATE_INCOMPATIBLE",
+    "INSTALL_FAILED_SIGNATURE",
+    "INSTALL_FAILED_TEST_ONLY",
+    "INSTALL_FAILED_INVALID_APK",
+    "INSTALL_FAILED_NO_MATCHING_ABIS",
+    "INSTALL_FAILED_OLDER_SDK",
+    "INSTALL_FAILED_ALREADY_EXISTS",
+    "INSTALL_FAILED_DUPLICATE_PACKAGE",
+    "INSTALL_PARSE_FAILED",
+    "INSTALL_FAILED_MISSING_SHARED_LIBRARY",
+    "INSTALL_FAILED_CONFLICTING_PROVIDER",
+)
+
+# 中文永不重跑标记（与上面英文标记同义，见 _NEVER_RETRY_MARKERS 的注释）。
+_NEVER_RETRY_MARKERS_ZH = (
+    "签名冲突", "签名不一致", "签名校验",
+    "空间不足", "存储空间不足",
+    "不允许降级", "版本比要装的更新",
+    "测试包", "APK 文件无效", "APK 无效",
+    "架构与设备不匹配", "架构不匹配",
+    "Android 版本高于设备", "要求的 Android 版本高于",
+    "已安装该应用", "同包名应用",
+)
+
+# 可自动重跑的失败原文标记（超时 / 设备瞬断）。
+# v6 G-12："eof" 不再是普通子串——用单词边界匹配，否则路径/包名里
+# 出现 "eof"（如 ".../eof.apk"）也会被误判为可重跑。
+_RETRYABLE_MARKERS = (
+    "timed out", "timeout", "超时",
+    "device offline", "device not found", "device disconnected",
+    "no devices", "no devices/emulators found",
+    "connection reset", "broken pipe", "connection aborted",
+    "connection timed out", "stream closed",
+    "device '", "device \"",  # adb "device 'X' not found" 类原文
+)
+
+# 单词边界匹配的可重跑标记（子串匹配太宽泛，单独处理）。
+_RETRYABLE_WORD_MARKERS = (
+    "eof",
+)
+
+
+def _has_word_marker(low: str, word: str) -> bool:
+    """单词边界匹配：前后不是字母/数字/下划线才算命中。"""
+    return re.search(r"(?<![A-Za-z0-9_])" + re.escape(word) + r"(?![A-Za-z0-9_])",
+                     low) is not None
+
+
+def _has_retryable_marker(low: str) -> bool:
+    if any(m in low for m in _RETRYABLE_MARKERS):
+        return True
+    return any(_has_word_marker(low, w) for w in _RETRYABLE_WORD_MARKERS)
+
+
+def is_auto_retryable_failure(raw_output: str = "",
+                              exc: BaseException | None = None) -> bool:
+    """v5 M4：这次失败是否值得自动重跑一次。
+
+    可重跑：AdbTimeoutError，或原文命中超时/设备瞬断标记。
+    永不重跑：签名冲突、空间不足、降级拒绝、包无效/架构/SDK 不匹配等
+    （命中 _NEVER_RETRY_MARKERS 即否决，优先级高于可重跑标记）。
+    取消（AdbCancelledError）永不重跑。空原文默认不可重跑。
+    """
+    if isinstance(exc, AdbCancelledError):
+        return False
+    if isinstance(exc, AdbTimeoutError):
+        return True
+    raw = (raw_output or "")
+    upper = raw.upper()
+    for marker in _NEVER_RETRY_MARKERS:
+        if marker in upper:
+            return False
+    # v6 G-12：中文永不重跑标记（翻译后文案同样否决）。
+    for marker in _NEVER_RETRY_MARKERS_ZH:
+        if marker in raw:
+            return False
+    low = raw.lower()
+    return _has_retryable_marker(low)
+
+
+# v5 M4：FTP 传输中断的可重跑标记（连接层瞬断；SIZE 不可用/校验失败不重跑，
+# 那是服务端能力问题，重跑一次也一样失败）。
+# v6 G-12："eof" 同样改单词边界匹配（见 _RETRYABLE_WORD_MARKERS）。
+_RETRYABLE_FTP_MARKERS = (
+    "timed out", "timeout", "超时",
+    "connection reset", "broken pipe", "connection aborted",
+    "connection timed out", "421",
+    "暂时", "temporar",
+)
+
+
+def is_retryable_ftp_failure(raw_output: str = "") -> bool:
+    """v5 M4：FTP 失败是否值得自动重传一次（传输中断类）。"""
+    raw = (raw_output or "")
+    low = raw.lower()
+    if "size" in low and ("不支持" in raw or "unavailable" in low
+                          or "无法校验" in raw or "大小不一致" in raw):
+        return False  # SIZE 不可用 / 校验失败：重传也一样，见 P0-2
+    if any(m in low for m in _RETRYABLE_FTP_MARKERS):
+        return True
+    return _has_word_marker(low, "eof")
+
+
 def translate_device_error(raw_output: str) -> str:
     """设备连接类错误的翻译（一句话）。无匹配时返回通用人话，不泄漏英文原文。"""
     raw = (raw_output or "").strip()
